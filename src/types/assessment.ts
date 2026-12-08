@@ -1,9 +1,9 @@
 import { z } from 'zod';
 
 export const AssessmentStatusSchema = z.enum([
-  'MEETS_STANDARD',
-  'DOES_NOT_MEET_STANDARD',
-  'CANNOT_ASSESS',
+  'Meets standard',
+  'Does not meet standard',
+  'Cannot assess',
 ]);
 
 export type AssessmentStatus = z.infer<typeof AssessmentStatusSchema>;
@@ -127,6 +127,14 @@ export const MeasurementSchema = z.object({
 
 export type Measurement = z.infer<typeof MeasurementSchema>;
 
+export const TimestampFrameSchema = z.object({
+  timestamp_s: z.number().nonnegative(),
+  frame: z.number().int().nonnegative(),
+});
+
+export type TimestampFrame = z.infer<typeof TimestampFrameSchema>;
+
+// Exact 15-field Audit JSON Schema (PRD v1.1 FR-10, Section 8)
 export const FindingSchema = z.object({
   analysis_id: z.string(),
   skill_version: z.string(),
@@ -134,26 +142,36 @@ export const FindingSchema = z.object({
   criterion_id: z.string(),
   criterion_name: z.string(),
   source_reference: z.string(),
-  source: z.object({
-    reference_page: z.string(),
-    section: z.string(),
-  }),
   status: AssessmentStatusSchema,
-  evidence: z.object({
-    timestamp_s: z.number().nonnegative(),
-    frame: z.number().int().nonnegative(),
-    observations: z.array(z.string()),
-    measurements: z.array(MeasurementSchema),
-  }),
+  timestamp_frame: TimestampFrameSchema,
+  observations: z.array(z.string()),
+  measurements: z.array(MeasurementSchema),
   confidence: z.number().min(0).max(1),
   uncertainty_reason: z.string().nullable(),
   explanation: z.string(),
   actionable_feedback: z.string(),
   overlay_references: z.array(z.string()),
-  deterministic_status: AssessmentStatusSchema.optional(),
 });
 
 export type Finding = z.infer<typeof FindingSchema>;
+
+export const REQUIRED_FINDING_FIELDS = [
+  'analysis_id',
+  'skill_version',
+  'repetition_id',
+  'criterion_id',
+  'criterion_name',
+  'source_reference',
+  'status',
+  'timestamp_frame',
+  'observations',
+  'measurements',
+  'confidence',
+  'uncertainty_reason',
+  'explanation',
+  'actionable_feedback',
+  'overlay_references',
+] as const;
 
 export const RepetitionReportSchema = z.object({
   rep_id: z.string(),
@@ -210,11 +228,7 @@ export const SkillCriterionSchema = z.object({
     'conditional',
     'not_observable_side_view',
   ]),
-  source: z.object({
-    reference_page: z.string().min(1),
-    section: z.string().min(1),
-    citation_label: z.string().min(1),
-  }),
+  source_reference: z.string().min(1),
   required_landmarks: z.array(z.string()),
   requires_bar_track: z.boolean().default(false),
   rule_summary: z.string().min(1),
@@ -231,11 +245,11 @@ export type SkillCriterion = z.infer<typeof SkillCriterionSchema>;
 
 export const SkillDefinitionSchema = z.object({
   skill_id: z.string().min(1),
-  version: z.string().min(1),
+  skill_version: z.string().min(1),
   name: z.string().min(1),
   reference_document: z.string().min(1),
   disclaimer: z.string().min(1),
-  confidence_policy: z.object({
+  confidence_thresholds: z.object({
     policy_note: z.string(),
     reliable_min: z.number().min(0.1).max(0.99),
     estimated_min: z.number().min(0.1).max(0.99),

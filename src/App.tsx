@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { signOut as firebaseSignOut } from 'firebase/auth';
 import { DashboardWorkspace } from './components/DashboardWorkspace.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { OfflineIndicator } from './components/PWAInstallBanner.tsx';
@@ -9,7 +8,7 @@ import {
   setAuthToken,
   type UserProfile,
 } from './lib/apiClient.ts';
-import { auth } from './lib/firebase.ts';
+import { signOutSupabase } from './lib/supabase.ts';
 
 export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -19,7 +18,7 @@ export default function App() {
     registerUnauthorizedHandler(() => {
       setProfile(null);
       setSessionNotice(
-        'Your verified session expired. Sign in again—your server-side analyses remain preserved.'
+        'Your verified session expired. Sign in again—your saved analyses remain preserved.'
       );
     });
   }, []);
@@ -30,11 +29,7 @@ export default function App() {
     } catch {
       // Ignore network errors during logout cleanup
     }
-    try {
-      await firebaseSignOut(auth);
-    } catch {
-      // Ignore if not signed in via Firebase
-    }
+    await signOutSupabase();
     setAuthToken(null);
     setProfile(null);
     setSessionNotice('You have been signed out.');

@@ -1,5 +1,6 @@
 import {
   AnalysisReportSchema,
+  REQUIRED_FINDING_FIELDS,
   type AnalysisReport,
   type AssessmentStatus,
   type Finding,
@@ -74,69 +75,63 @@ function evaluateCriterionForRep(
   const frames = observations.frames;
   const bottomFrame = frames[rep.bottomFrame] ?? frames[0];
   const repFrames = frames.slice(rep.startFrame, Math.min(rep.endFrame + 1, frames.length));
-  const policy = skill.confidence_policy;
+  const thresholds = skill.confidence_thresholds;
   const videoH = observations.videoMetadata.height;
   const videoW = observations.videoMetadata.width;
 
   const baseFinding = {
     analysis_id: analysisId,
-    skill_version: skill.version,
+    skill_version: skill.skill_version,
     repetition_id: rep.repId,
     criterion_id: criterion.criterion_id,
     criterion_name: criterion.criterion_name,
-    source_reference: criterion.source.citation_label,
-    source: {
-      reference_page: criterion.source.reference_page,
-      section: criterion.source.section,
-    },
+    source_reference: criterion.source_reference,
   };
 
-  // 1. Non-observable from side view
+  // 1. Non-observable from pure side view (stance_width_and_toe_angle, knees_parallel_to_feet)
   if (criterion.side_view_observability === 'not_observable_side_view') {
     return {
       ...baseFinding,
-      status: 'CANNOT_ASSESS',
-      deterministic_status: 'CANNOT_ASSESS',
-      evidence: {
+      status: 'Cannot assess',
+      timestamp_frame: {
         timestamp_s: round(rep.bottomTimeS, 2),
         frame: rep.bottomFrame,
-        observations: [
-          'Input recording is a side-view clip; frontal/overhead geometry is absent.',
-        ],
-        measurements: [],
       },
+      observations: [
+        'Input recording is a side-view clip; frontal or overhead geometry is not visible.',
+      ],
+      measurements: [],
       confidence: 0,
       uncertainty_reason:
-        'Criterion requires frontal or oblique camera geometry and is not observable from a pure side view.',
-      explanation: `${criterion.criterion_name} cannot be verified from a pure side-view recording because lateral alignment is foreshortened.`,
+        'Criterion requires a front or oblique camera view and cannot be evaluated from a side-on recording.',
+      explanation: `${criterion.criterion_name} cannot be assessed from a pure side-view recording because lateral alignment is foreshortened.`,
       actionable_feedback: criterion.supported_cues.cannot_assess,
       overlay_references: [],
     };
   }
 
-  // 2. Camera perspective check
-  if (observations.videoMetadata.sideViewScore < policy.side_view_min) {
+  // 2. Side-view camera angle gate
+  if (observations.videoMetadata.sideViewScore < thresholds.side_view_min) {
     return {
       ...baseFinding,
-      status: 'CANNOT_ASSESS',
-      deterministic_status: 'CANNOT_ASSESS',
-      evidence: {
+      status: 'Cannot assess',
+      timestamp_frame: {
         timestamp_s: round(rep.bottomTimeS, 2),
         frame: rep.bottomFrame,
-        observations: [
-          `Side-view alignment score (${round(observations.videoMetadata.sideViewScore, 2)}) is below the configured side-view gate (${policy.side_view_min}).`,
-        ],
-        measurements: [],
       },
+      observations: [
+        `Side-view alignment score (${round(observations.videoMetadata.sideViewScore, 2)}) is below the skill threshold (${thresholds.side_view_min}).`,
+      ],
+      measurements: [],
       confidence: round(observations.videoMetadata.sideViewScore, 2),
-      uncertainty_reason: 'Camera perspective is not sufficiently side-on for valid sagittal geometry.',
-      explanation: `Cannot assess ${criterion.criterion_name.toLowerCase()} because the camera angle appears oblique or front-facing rather than side-on.`,
-      actionable_feedback: 'Place the camera level and directly perpendicular to the lifter side profile.',
+      uncertainty_reason:
+        'Camera perspective is oblique or front-facing rather than side-on; sagittal geometry is unreliable.',
+      explanation: `Cannot assess ${criterion.criterion_name.toLowerCase()} because the camera angle is not sufficiently side-on for valid sagittal measurement.`,
+      actionable_feedback: 'Place the camera level and directly perpendicular to your side profile.',
       overlay_references: [],
     };
   }
 
-  // 3. Check required landmarks at bottom (and across rep if temporal)
   const bottomCheck = weakestLandmarkConfidence(bottomFrame, criterion.required_landmarks);
   const footCroppedFlag = observations.qualityFlags.find((f) => f.code === 'CROPPED_FOOT');
 
@@ -145,7 +140,7 @@ function evaluateCriterionForRep(
     const hip = bottomFrame.landmarks.hip;
     const knee = bottomFrame.landmarks.knee;
     const minDrop = Number(criterion.parameters.min_hip_below_patella_norm ?? 0.005);
-    const hipBelowPatellaNorm = hip.y - knee.y; // positive => hip is lower on screen (deeper)
+    const hipBelowPatellaNorm = hip.y - knee.y; // positive => hip is lower on screen (below patella)
     const hipBelowPatellaPx = hipBelowPatellaNorm * videoH;
 
     const measurements: Measurement[] = [
@@ -173,53 +168,51 @@ function evaluateCriterionForRep(
       },
     ];
 
-    if (bottomCheck.minConfidence < policy.reliable_min) {
+    if (bottomCheck.minConfidence < thresholds.reliable_min) {
       const missingPoint = bottomCheck.weakestName ?? 'hip/knee';
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Bottom timestamp ${formatTime(rep.bottomTimeS)}; weakest required landmark (${missingPoint}) visibility is ${bottomCheck.minConfidence.toFixed(2)} (below configured gate ${policy.reliable_min.toFixed(2)}).`,
-          ],
-          measurements,
         },
+        observations: [
+          `At bottom (${formatTime(rep.bottomTimeS)}), weakest required landmark (${missingPoint}) visibility is ${bottomCheck.minConfidence.toFixed(2)}, below threshold ${thresholds.reliable_min.toFixed(2)}.`,
+        ],
+        measurements,
         confidence: bottomCheck.minConfidence,
-        uncertainty_reason: `The ${missingPoint} landmark has low visibility (${bottomCheck.minConfidence.toFixed(2)}) or occlusion at the bottom position (${formatTime(rep.bottomTimeS)}).`,
-        explanation: `Cannot assess squat depth because the ${missingPoint} landmark is obscured or low-confidence at the bottom position (${formatTime(rep.bottomTimeS)}), preventing verification against the patella level.`,
+        uncertainty_reason: `The ${missingPoint} landmark is occluded or low-confidence (${bottomCheck.minConfidence.toFixed(2)}) at the bottom position (${formatTime(rep.bottomTimeS)}).`,
+        explanation: `Cannot assess squat depth because the ${missingPoint} landmark is obscured or low-confidence at the bottom position (${formatTime(rep.bottomTimeS)}).`,
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['hip_point', 'knee_point', 'depth_horizontal_line'],
       };
     }
 
     const meets = hipBelowPatellaNorm >= minDrop;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(rep.bottomTimeS, 2),
         frame: rep.bottomFrame,
-        observations: [
-          meets
-            ? `The tracked hip estimate appears below the tracked knee/patella level at ${formatTime(rep.bottomTimeS)} (+${round(hipBelowPatellaPx, 1)} px below patella estimate).`
-            : `The tracked hip estimate remains above or level with the tracked knee/patella level at ${formatTime(rep.bottomTimeS)} (${round(hipBelowPatellaPx, 1)} px relative to patella estimate).`,
-          'Note: Pose hip/knee landmarks estimate anatomical hip crease and top of patella; visually confirm on the bottom frame.',
-        ],
-        measurements,
       },
+      observations: [
+        meets
+          ? `Tracked hip estimate descends below tracked knee/patella level at ${formatTime(rep.bottomTimeS)} (+${round(hipBelowPatellaPx, 1)} px below patella estimate).`
+          : `Tracked hip estimate remains above or level with tracked knee/patella level at ${formatTime(rep.bottomTimeS)} (${round(hipBelowPatellaPx, 1)} px relative to patella estimate).`,
+        'Pose hip and knee landmarks estimate anatomical hip crease and top of patella; visually verify on the bottom frame.',
+      ],
+      measurements,
       confidence: bottomCheck.minConfidence,
       uncertainty_reason:
         hip.source === 'estimated' || knee.source === 'estimated'
-          ? 'One or more landmarks were temporally smoothed/estimated.'
+          ? 'One or more bottom-frame landmarks were temporally smoothed/estimated.'
           : null,
       explanation: meets
-        ? `At ${formatTime(rep.bottomTimeS)}, the tracked hip estimate descends below the tracked knee/patella line, matching the reference depth standard.`
-        : `At ${formatTime(rep.bottomTimeS)}, the tracked hip estimate does not drop below the tracked knee/patella line as described in the reference.`,
+        ? `At ${formatTime(rep.bottomTimeS)}, the tracked hip estimate descends below the tracked patella level, matching the reference depth standard.`
+        : `At ${formatTime(rep.bottomTimeS)}, the tracked hip estimate does not drop below the tracked patella level as required by the reference.`,
       actionable_feedback: meets
         ? criterion.supported_cues.meets
         : criterion.supported_cues.does_not_meet,
@@ -227,36 +220,35 @@ function evaluateCriterionForRep(
     };
   }
 
-  // --- CRITERION: bar_midfoot ---
-  if (criterion.criterion_id === 'bar_midfoot') {
-    if (footCroppedFlag || bottomCheck.minConfidence < policy.reliable_min) {
+  // --- CRITERION: bar_over_midfoot ---
+  if (criterion.criterion_id === 'bar_over_midfoot') {
+    if (footCroppedFlag || bottomCheck.minConfidence < thresholds.reliable_min) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            footCroppedFlag
-              ? `Foot landmarks appear cropped or out of frame (${footCroppedFlag.message}).`
-              : `Foot landmark (${bottomCheck.weakestName}) confidence ${bottomCheck.minConfidence.toFixed(2)} is below configured gate ${policy.reliable_min.toFixed(2)}.`,
-          ],
-          measurements: [],
         },
+        observations: [
+          footCroppedFlag
+            ? `Foot landmarks are cropped or out of frame (${footCroppedFlag.message}).`
+            : `Foot landmark (${bottomCheck.weakestName}) visibility (${bottomCheck.minConfidence.toFixed(2)}) is below threshold ${thresholds.reliable_min.toFixed(2)}.`,
+        ],
+        measurements: [],
         confidence: bottomCheck.minConfidence,
         uncertainty_reason: footCroppedFlag
-          ? 'Foot is cropped or outside frame, so midfoot reference line cannot be established.'
-          : `Foot landmark (${bottomCheck.weakestName}) visibility is insufficient to estimate midfoot.`,
+          ? 'Feet are cropped or outside frame, so the midfoot reference line cannot be established.'
+          : `Foot landmark (${bottomCheck.weakestName}) visibility is too low to locate midfoot reliably.`,
         explanation:
-          'Cannot assess barbell alignment over midfoot because the foot landmarks needed to establish the midfoot plumbline are cropped or unreliable.',
+          'Cannot assess bar-over-midfoot alignment because the foot landmarks needed to establish the midfoot plumbline are cropped or unreliable.',
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['midfoot_plumbline', 'bar_path'],
       };
     }
 
     const validBarFrames = repFrames.filter(
-      (f) => f.bar.method !== 'unavailable' && f.bar.confidence >= policy.reliable_min
+      (f) => f.bar.method !== 'unavailable' && f.bar.confidence >= thresholds.reliable_min
     );
     const continuity = repFrames.length > 0 ? validBarFrames.length / repFrames.length : 0;
     const minBarConf =
@@ -264,35 +256,34 @@ function evaluateCriterionForRep(
         ? Math.min(...validBarFrames.map((f) => f.bar.confidence))
         : 0;
 
-    if (continuity < policy.bar_track_continuity_min || validBarFrames.length < 3) {
+    if (continuity < thresholds.bar_track_continuity_min || validBarFrames.length < 3) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Barbell track continuity across ${rep.repId} is ${Math.round(continuity * 100)}% (below configured gate ${Math.round(policy.bar_track_continuity_min * 100)}%).`,
-            'Bar position was not substituted from shoulder landmarks.',
-          ],
-          measurements: [
-            {
-              name: 'bar_track_continuity',
-              value: round(continuity, 2),
-              unit: 'ratio',
-              frame: rep.bottomFrame,
-              timestamp_s: round(rep.bottomTimeS, 2),
-              confidence: round(minBarConf, 2),
-              method: 'plate_sleeve_tracker',
-              observed_or_estimated: 'estimated',
-            },
-          ],
         },
+        observations: [
+          `Barbell track continuity across ${rep.repId} is ${Math.round(continuity * 100)}%, below the configured threshold (${Math.round(thresholds.bar_track_continuity_min * 100)}%).`,
+          'Bar coordinates were not substituted from shoulder landmarks.',
+        ],
+        measurements: [
+          {
+            name: 'bar_track_continuity',
+            value: round(continuity, 2),
+            unit: 'ratio',
+            frame: rep.bottomFrame,
+            timestamp_s: round(rep.bottomTimeS, 2),
+            confidence: round(minBarConf, 2),
+            method: 'plate_sleeve_tracker',
+            observed_or_estimated: 'estimated',
+          },
+        ],
         confidence: round(Math.min(continuity, minBarConf), 2),
         uncertainty_reason:
-          'Barbell detection was lost or interfered with by plates/rack; bar path cannot be reliably verified.',
-        explanation: `Cannot assess bar-over-midfoot alignment for ${rep.repId} because the barbell track was unreliable or obscured (${Math.round(continuity * 100)}% continuity).`,
+          'Barbell detection fell below the confidence gate due to low contrast, plate overlap, or rack interference.',
+        explanation: `Cannot assess bar-over-midfoot alignment for ${rep.repId} because the barbell track continuity (${Math.round(continuity * 100)}%) was insufficient to verify vertical bar path.`,
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['midfoot_plumbline', 'bar_path'],
       };
@@ -305,7 +296,6 @@ function evaluateCriterionForRep(
 
     for (const f of validBarFrames) {
       const signed = f.bar.x - midfootX;
-      // Positive anterior deviation depends on facing direction
       const anteriorSigned = f.facing === 'right' ? signed : -signed;
       if (Math.abs(anteriorSigned) > maxAbsDevNorm) {
         maxAbsDevNorm = Math.abs(anteriorSigned);
@@ -319,7 +309,7 @@ function evaluateCriterionForRep(
     const direction = maxDevSigned >= 0 ? 'anterior (forward)' : 'posterior (backward)';
     const maxAllowedRatio = Number(criterion.parameters.max_deviation_foot_ratio ?? 0.65);
     const meets = deviationFootRatio <= maxAllowedRatio;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
     const combinedConf = round(Math.min(bottomCheck.minConfidence, minBarConf), 2);
 
     const measurements: Measurement[] = [
@@ -348,21 +338,20 @@ function evaluateCriterionForRep(
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(peakDevFrame.timestampS, 2),
         frame: peakDevFrame.frameIndex,
-        observations: [
-          `Peak ${direction} bar offset relative to estimated midfoot occurred at ${formatTime(peakDevFrame.timestampS)} (${round(deviationFootRatio, 2)} foot-lengths / ${round(deviationPx, 1)} px, uncalibrated).`,
-          `Bar track continuity across repetition: ${Math.round(continuity * 100)}%.`,
-        ],
-        measurements,
       },
+      observations: [
+        `Peak ${direction} bar offset relative to estimated midfoot occurred at ${formatTime(peakDevFrame.timestampS)} (${round(deviationFootRatio, 2)} foot-lengths / ${round(deviationPx, 1)} px, uncalibrated).`,
+        `Bar track continuity across repetition: ${Math.round(continuity * 100)}%.`,
+      ],
+      measurements,
       confidence: combinedConf,
       uncertainty_reason: null,
       explanation: meets
-        ? `The tracked barbell path stays vertically centered around the estimated midfoot throughout ${rep.repId}, peaking at ${round(deviationFootRatio, 2)} foot-lengths offset.`
-        : `Observed ${direction} bar deviation relative to estimated midfoot at ${formatTime(peakDevFrame.timestampS)} (${round(deviationFootRatio, 2)} foot-lengths / ${round(deviationPx, 1)} px).`,
+        ? `The tracked barbell path remains vertically centered around the estimated midfoot throughout ${rep.repId}, peaking at ${round(deviationFootRatio, 2)} foot-lengths offset.`
+        : `Observed ${direction} bar drift relative to estimated midfoot at ${formatTime(peakDevFrame.timestampS)} (${round(deviationFootRatio, 2)} foot-lengths / ${round(deviationPx, 1)} px).`,
       actionable_feedback: meets
         ? criterion.supported_cues.meets
         : criterion.supported_cues.does_not_meet,
@@ -370,8 +359,8 @@ function evaluateCriterionForRep(
     };
   }
 
-  // --- CRITERION: back_angle_observation ---
-  if (criterion.criterion_id === 'back_angle_observation') {
+  // --- CRITERION: back_angle ---
+  if (criterion.criterion_id === 'back_angle') {
     const torsoDeg = computeTorsoAngleDeg(bottomFrame);
     const measurements: Measurement[] = [
       {
@@ -390,73 +379,68 @@ function evaluateCriterionForRep(
       },
     ];
 
-    if (bottomCheck.minConfidence < policy.reliable_min) {
+    if (bottomCheck.minConfidence < thresholds.reliable_min) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Weakest torso landmark (${bottomCheck.weakestName}) confidence ${bottomCheck.minConfidence.toFixed(2)} is below ${policy.reliable_min.toFixed(2)}.`,
-          ],
-          measurements,
         },
+        observations: [
+          `Weakest torso landmark (${bottomCheck.weakestName}) visibility (${bottomCheck.minConfidence.toFixed(2)}) is below threshold ${thresholds.reliable_min.toFixed(2)}.`,
+        ],
+        measurements,
         confidence: bottomCheck.minConfidence,
-        uncertainty_reason: `Torso plane cannot be reliably established because ${bottomCheck.weakestName} visibility is low at ${formatTime(rep.bottomTimeS)}.`,
-        explanation: `Cannot measure back angle at ${formatTime(rep.bottomTimeS)} because the ${bottomCheck.weakestName} landmark is not reliably tracked.`,
+        uncertainty_reason: `Torso plane cannot be reliably measured because ${bottomCheck.weakestName} visibility is low at ${formatTime(rep.bottomTimeS)}.`,
+        explanation: `Cannot assess back angle at ${formatTime(rep.bottomTimeS)} because the ${bottomCheck.weakestName} landmark is not reliably tracked.`,
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['torso_vector'],
       };
     }
 
-    // By default in v1.1.0, enforce_pass_fail is false so ~45° is never treated as a universal pass/fail threshold!
     if (!criterion.enforce_pass_fail) {
       return {
         ...baseFinding,
-        status: 'MEETS_STANDARD',
-        deterministic_status: 'MEETS_STANDARD',
-        evidence: {
+        status: 'Meets standard',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Observed torso-to-floor inclination at bottom (${formatTime(rep.bottomTimeS)}): ${round(torsoDeg, 1)}° from horizontal.`,
-            'Contextual note: Reference mentions ~45° as a teaching illustration, not a universal pass/fail cutoff across anthropometries and bar placements.',
-          ],
-          measurements,
         },
+        observations: [
+          `Observed torso-to-floor inclination at bottom (${formatTime(rep.bottomTimeS)}): ${round(torsoDeg, 1)} deg from horizontal.`,
+          'Reference pp.9-11 & pp.22-23 illustrate ~45 deg contextually depending on bar position and anthropometry rather than a single universal cutoff.',
+        ],
+        measurements,
         confidence: bottomCheck.minConfidence,
         uncertainty_reason:
-          'Reported as a contextual biomechanical observation; back angle varies validly with femur length and bar position.',
-        explanation: `Observed torso-to-floor angle is ${round(torsoDeg, 1)}° at ${formatTime(rep.bottomTimeS)}. Because the reference describes ~45° contextually rather than as a universal cutoff, this measurement is logged without an arbitrary pass/fail threshold.`,
+          'Reported as a contextual biomechanical observation; optimal back angle varies with femur length and bar placement.',
+        explanation: `Observed torso-to-floor angle is ${round(torsoDeg, 1)}° at ${formatTime(rep.bottomTimeS)}. Because the reference describes ~45° contextually rather than as a universal cutoff, this inclination is logged without an arbitrary pass/fail threshold.`,
         actionable_feedback: criterion.supported_cues.meets,
         overlay_references: ['torso_vector'],
       };
     }
 
-    // If user explicitly edits skill YAML to set enforce_pass_fail: true
     const minDeg = Number(criterion.parameters.custom_min_deg ?? 30);
     const maxDeg = Number(criterion.parameters.custom_max_deg ?? 68);
     const meets = torsoDeg >= minDeg && torsoDeg <= maxDeg;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(rep.bottomTimeS, 2),
         frame: rep.bottomFrame,
-        observations: [
-          `Observed torso-to-floor angle at bottom (${formatTime(rep.bottomTimeS)}): ${round(torsoDeg, 1)}° (custom skill band ${minDeg}°–${maxDeg}°).`,
-        ],
-        measurements,
       },
+      observations: [
+        `Observed torso-to-floor angle at bottom (${formatTime(rep.bottomTimeS)}): ${round(torsoDeg, 1)} deg (skill band ${minDeg}-${maxDeg} deg).`,
+      ],
+      measurements,
       confidence: bottomCheck.minConfidence,
       uncertainty_reason: null,
       explanation: meets
-        ? `Observed torso-to-floor angle (${round(torsoDeg, 1)}°) at ${formatTime(rep.bottomTimeS)} falls within the active skill revision range (${minDeg}°–${maxDeg}°).`
-        : `Observed torso-to-floor angle (${round(torsoDeg, 1)}°) at ${formatTime(rep.bottomTimeS)} falls outside the active skill revision range (${minDeg}°–${maxDeg}°).`,
+        ? `Observed torso-to-floor angle (${round(torsoDeg, 1)}°) at ${formatTime(rep.bottomTimeS)} falls within the configured skill range (${minDeg}°–${maxDeg}°).`
+        : `Observed torso-to-floor angle (${round(torsoDeg, 1)}°) at ${formatTime(rep.bottomTimeS)} falls outside the configured skill range (${minDeg}°–${maxDeg}°).`,
       actionable_feedback: meets
         ? criterion.supported_cues.meets
         : criterion.supported_cues.does_not_meet,
@@ -477,23 +461,22 @@ function evaluateCriterionForRep(
       weakestLandmarkConfidence(earlyFrame, ['hip', 'shoulder']).minConfidence
     );
 
-    if (ascentFrames.length < 3 || minAscentConf < policy.reliable_min) {
+    if (ascentFrames.length < 3 || minAscentConf < thresholds.reliable_min) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Ascent hip/shoulder tracking confidence (${round(minAscentConf, 2)}) or frame coverage (${ascentFrames.length} frames) is below the configured reliability gate.`,
-          ],
-          measurements: [],
         },
+        observations: [
+          `Ascent hip/shoulder tracking confidence (${round(minAscentConf, 2)}) or ascent frame count (${ascentFrames.length}) is below threshold.`,
+        ],
+        measurements: [],
         confidence: round(minAscentConf, 2),
         uncertainty_reason:
-          'Hip drive is a temporal ascent criterion and cannot be reliably assessed when hip or shoulder tracking is weak.',
-        explanation: `Cannot assess hip drive out of the bottom for ${rep.repId} because hip/shoulder landmark confidence dropped to ${round(minAscentConf, 2)} during initial ascent.`,
+          'Hip drive is a temporal ascent transition criterion and cannot be reliably assessed when hip or shoulder tracking drops below threshold.',
+        explanation: `Cannot assess hip drive out of the bottom for ${rep.repId} because hip/shoulder confidence dropped to ${round(minAscentConf, 2)} during initial ascent.`,
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['hip_point', 'torso_vector'],
       };
@@ -501,13 +484,13 @@ function evaluateCriterionForRep(
 
     const bottomTorsoDeg = computeTorsoAngleDeg(bottomFrame);
     const earlyTorsoDeg = computeTorsoAngleDeg(earlyFrame);
-    const torsoDropDeg = bottomTorsoDeg - earlyTorsoDeg; // positive => chest pitched forward further during ascent
-    const hipRiseNorm = bottomFrame.landmarks.hip.y - earlyFrame.landmarks.hip.y; // positive => hip rose upward
+    const torsoDropDeg = bottomTorsoDeg - earlyTorsoDeg;
+    const hipRiseNorm = bottomFrame.landmarks.hip.y - earlyFrame.landmarks.hip.y;
 
     const maxCollapse = Number(criterion.parameters.max_torso_collapse_deg ?? 12);
     const minRise = Number(criterion.parameters.min_initial_hip_rise_norm ?? 0.015);
     const meets = hipRiseNorm >= minRise && torsoDropDeg <= maxCollapse;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
 
     const measurements: Measurement[] = [
       {
@@ -535,15 +518,14 @@ function evaluateCriterionForRep(
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(earlyFrame.timestampS, 2),
         frame: earlyFrame.frameIndex,
-        observations: [
-          `Between ${formatTime(rep.bottomTimeS)} and ${formatTime(earlyFrame.timestampS)}, hip estimate rose ${round(hipRiseNorm * 100, 1)}% of frame height with a ${round(-torsoDropDeg, 1)}° torso angle change.`,
-        ],
-        measurements,
       },
+      observations: [
+        `Between ${formatTime(rep.bottomTimeS)} and ${formatTime(earlyFrame.timestampS)}, tracked hip rose ${round(hipRiseNorm * 100, 1)}% of frame height with a ${round(-torsoDropDeg, 1)} deg torso angle shift.`,
+      ],
+      measurements,
       confidence: round(minAscentConf, 2),
       uncertainty_reason:
         'Partially inferential criterion derived from 2D side-view hip and torso trajectories.',
@@ -559,25 +541,25 @@ function evaluateCriterionForRep(
 
   // --- CRITERION: feet_flat ---
   if (criterion.criterion_id === 'feet_flat') {
-    if (footCroppedFlag || bottomCheck.minConfidence < policy.reliable_min) {
+    if (footCroppedFlag || bottomCheck.minConfidence < thresholds.reliable_min) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            footCroppedFlag
-              ? `Full foot is not visible (${footCroppedFlag.message}).`
-              : `Foot landmark (${bottomCheck.weakestName}) visibility (${bottomCheck.minConfidence.toFixed(2)}) is below configured gate (${policy.reliable_min.toFixed(2)}).`,
-          ],
-          measurements: [],
         },
+        observations: [
+          footCroppedFlag
+            ? `Full foot is cropped or out of frame (${footCroppedFlag.message}).`
+            : `Foot landmark (${bottomCheck.weakestName}) visibility (${bottomCheck.minConfidence.toFixed(2)}) is below threshold (${thresholds.reliable_min.toFixed(2)}).`,
+        ],
+        measurements: [],
         confidence: bottomCheck.minConfidence,
-        uncertainty_reason: 'Heel, forefoot, and floor contact line must all be visible to assess flat feet.',
+        uncertainty_reason:
+          'Heel, forefoot, and floor contact line must all remain visible in frame to assess flat feet.',
         explanation:
-          'Cannot assess foot flatness because the full foot and floor contact proxy are cropped or below confidence threshold.',
+          'Cannot assess whether feet stay flat because the heel or forefoot landmarks are cropped or below confidence threshold.',
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: ['foot_contact_line'],
       };
@@ -601,35 +583,34 @@ function evaluateCriterionForRep(
 
     const maxAllowedLift = Number(criterion.parameters.max_heel_lift_norm ?? 0.018);
     const meets = maxLiftNorm <= maxAllowedLift;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
 
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(liftFrame.timestampS, 2),
         frame: liftFrame.frameIndex,
-        observations: [
-          `Maximum vertical heel/forefoot vertical shift across ${rep.repId}: ${round(maxLiftNorm * videoH, 1)} px (${round(maxLiftNorm, 4)} norm frame height).`,
-        ],
-        measurements: [
-          {
-            name: 'max_foot_vertical_lift',
-            value: round(maxLiftNorm, 4),
-            unit: 'norm_frame_height',
-            frame: liftFrame.frameIndex,
-            timestamp_s: round(liftFrame.timestampS, 2),
-            confidence: bottomCheck.minConfidence,
-            method: 'heel_toe_baseline_dy',
-            observed_or_estimated: 'estimated',
-          },
-        ],
       },
+      observations: [
+        `Maximum heel/forefoot vertical shift across ${rep.repId}: ${round(maxLiftNorm * videoH, 1)} px (${round(maxLiftNorm, 4)} norm frame height).`,
+      ],
+      measurements: [
+        {
+          name: 'max_foot_vertical_lift',
+          value: round(maxLiftNorm, 4),
+          unit: 'norm_frame_height',
+          frame: liftFrame.frameIndex,
+          timestamp_s: round(liftFrame.timestampS, 2),
+          confidence: bottomCheck.minConfidence,
+          method: 'heel_toe_baseline_dy',
+          observed_or_estimated: 'estimated',
+        },
+      ],
       confidence: bottomCheck.minConfidence,
       uncertainty_reason: null,
       explanation: meets
-        ? `Tracked heel and forefoot landmarks remain planted near the floor baseline throughout ${rep.repId}.`
+        ? `Tracked heel and forefoot landmarks remain planted flat near the floor baseline throughout ${rep.repId}.`
         : `Observed vertical heel or forefoot lift of ${round(maxLiftNorm * videoH, 1)} px near ${formatTime(liftFrame.timestampS)}.`,
       actionable_feedback: meets
         ? criterion.supported_cues.meets
@@ -640,28 +621,27 @@ function evaluateCriterionForRep(
 
   // --- CRITERION: eye_gaze ---
   if (criterion.criterion_id === 'eye_gaze') {
-    const minFaceConf = Number(criterion.parameters.min_face_landmark_confidence ?? 0.88);
+    const minFaceConf = Number(criterion.parameters.min_face_landmark_confidence ?? 0.9);
     const minResH = Number(criterion.parameters.min_video_height_px ?? 1080);
     const lowFaceFlag = observations.qualityFlags.find((f) => f.code === 'LOW_FACE_RESOLUTION');
 
     if (lowFaceFlag || videoH < minResH || bottomCheck.minConfidence < minFaceConf) {
       return {
         ...baseFinding,
-        status: 'CANNOT_ASSESS',
-        deterministic_status: 'CANNOT_ASSESS',
-        evidence: {
+        status: 'Cannot assess',
+        timestamp_frame: {
           timestamp_s: round(rep.bottomTimeS, 2),
           frame: rep.bottomFrame,
-          observations: [
-            `Face/eye direction fidelity is insufficient in ordinary full-body footage (resolution ${videoW}x${videoH}, ear/eye confidence ${bottomCheck.minConfidence.toFixed(2)}).`,
-          ],
-          measurements: [],
         },
+        observations: [
+          `Face/eye direction resolution is not verified in full-body footage (${videoW}x${videoH}, ear/eye confidence ${bottomCheck.minConfidence.toFixed(2)}).`,
+        ],
+        measurements: [],
         confidence: bottomCheck.minConfidence,
         uncertainty_reason:
-          'Eye gaze requires clear face/eye direction at adequate resolution and cannot be guessed from full-body pose landmarks.',
+          'Eye gaze requires verified face/eye resolution and defaults to Cannot assess in ordinary full-body gym video.',
         explanation:
-          'Cannot assess eye gaze because pupil/eye direction is not reliably resolvable in full-body side-view video.',
+          'Cannot assess eye gaze because face and eye orientation are not reliably resolvable in full-body side-view video.',
         actionable_feedback: criterion.supported_cues.cannot_assess,
         overlay_references: [],
       };
@@ -669,30 +649,29 @@ function evaluateCriterionForRep(
 
     const headPitchDy = bottomFrame.landmarks.eye.y - bottomFrame.landmarks.ear.y;
     const meets = headPitchDy >= -0.015;
-    const status: AssessmentStatus = meets ? 'MEETS_STANDARD' : 'DOES_NOT_MEET_STANDARD';
+    const status: AssessmentStatus = meets ? 'Meets standard' : 'Does not meet standard';
     return {
       ...baseFinding,
       status,
-      deterministic_status: status,
-      evidence: {
+      timestamp_frame: {
         timestamp_s: round(rep.bottomTimeS, 2),
         frame: rep.bottomFrame,
-        observations: [
-          `High-resolution head pitch proxy (eye vs ear y-offset: ${round(headPitchDy, 4)} norm) recorded at ${formatTime(rep.bottomTimeS)}.`,
-        ],
-        measurements: [
-          {
-            name: 'eye_to_ear_vertical_offset',
-            value: round(headPitchDy, 4),
-            unit: 'norm_frame_height',
-            frame: rep.bottomFrame,
-            timestamp_s: round(rep.bottomTimeS, 2),
-            confidence: bottomCheck.minConfidence,
-            method: 'eye_ear_pitch_proxy',
-            observed_or_estimated: 'estimated',
-          },
-        ],
       },
+      observations: [
+        `High-resolution head pitch proxy (eye vs ear vertical offset: ${round(headPitchDy, 4)} norm) recorded at ${formatTime(rep.bottomTimeS)}.`,
+      ],
+      measurements: [
+        {
+          name: 'eye_to_ear_vertical_offset',
+          value: round(headPitchDy, 4),
+          unit: 'norm_frame_height',
+          frame: rep.bottomFrame,
+          timestamp_s: round(rep.bottomTimeS, 2),
+          confidence: bottomCheck.minConfidence,
+          method: 'eye_ear_pitch_proxy',
+          observed_or_estimated: 'estimated',
+        },
+      ],
       confidence: bottomCheck.minConfidence,
       uncertainty_reason: 'Derived from head-pitch proxy rather than direct iris tracking.',
       explanation: meets
@@ -705,22 +684,22 @@ function evaluateCriterionForRep(
     };
   }
 
-  // Fallback for unknown/custom criterion added in skill file without matching evaluator
+  // Fallback for unknown/custom criterion without a deterministic evaluator
   return {
     ...baseFinding,
-    status: 'CANNOT_ASSESS',
-    deterministic_status: 'CANNOT_ASSESS',
-    evidence: {
+    status: 'Cannot assess',
+    timestamp_frame: {
       timestamp_s: round(rep.bottomTimeS, 2),
       frame: rep.bottomFrame,
-      observations: [
-        `Criterion "${criterion.criterion_id}" has no registered deterministic evaluator in the runtime engine.`,
-      ],
-      measurements: [],
     },
+    observations: [
+      `Criterion "${criterion.criterion_id}" has no registered deterministic evaluator in the runtime engine.`,
+    ],
+    measurements: [],
     confidence: 0,
-    uncertainty_reason: 'Missing deterministic rule handler; engine will not improvise a requirement.',
-    explanation: `Cannot assess ${criterion.criterion_name} because no deterministic geometry evaluator is configured for criterion ID "${criterion.criterion_id}".`,
+    uncertainty_reason:
+      'Missing deterministic rule handler; engine will not improvise a requirement.',
+    explanation: `Cannot assess ${criterion.criterion_name} because no deterministic evaluator is configured for criterion ID "${criterion.criterion_id}".`,
     actionable_feedback: criterion.supported_cues.cannot_assess,
     overlay_references: [],
   };
@@ -745,7 +724,7 @@ export function evaluateSquatObservations(
       ok: false,
       errorCode: 'NO_PERSON_DETECTED',
       errorMessage:
-        'No person was reliably detected in the uploaded video. Record one lifter from a clear side angle with good lighting.',
+        'No person was reliably detected in the uploaded video. Record one lifter from a stable side-on camera with full body, feet, and barbell visible in good lighting.',
     };
   }
 
@@ -754,7 +733,7 @@ export function evaluateSquatObservations(
       ok: false,
       errorCode: 'NO_COMPLETE_REP',
       errorMessage:
-        'No complete descent-and-ascent squat repetition was detected. Ensure the clip begins and ends standing upright with at least one full squat.',
+        'No complete squat repetition was detected. Start and finish standing upright with at least one full descent and ascent, keeping hips, knees, and feet clearly framed.',
     };
   }
 
@@ -769,8 +748,8 @@ export function evaluateSquatObservations(
     );
 
     for (const f of findings) {
-      if (f.status === 'MEETS_STANDARD') meets += 1;
-      else if (f.status === 'DOES_NOT_MEET_STANDARD') doesNotMeet += 1;
+      if (f.status === 'Meets standard') meets += 1;
+      else if (f.status === 'Does not meet standard') doesNotMeet += 1;
       else cannotAssess += 1;
     }
 
@@ -784,22 +763,21 @@ export function evaluateSquatObservations(
     };
   });
 
-  // Determine highest-confidence priority focus (AI Spec §8)
   const allFindings = repReports.flatMap((r) => r.findings);
   const failedFindings = allFindings
-    .filter((f) => f.status === 'DOES_NOT_MEET_STANDARD')
+    .filter((f) => f.status === 'Does not meet standard')
     .sort((a, b) => b.confidence - a.confidence);
   const occludedFindings = allFindings.filter(
     (f) =>
-      f.status === 'CANNOT_ASSESS' &&
-      !['stance_width', 'toe_angle', 'knees_track_feet', 'eye_gaze'].includes(f.criterion_id)
+      f.status === 'Cannot assess' &&
+      !['stance_width_and_toe_angle', 'knees_parallel_to_feet', 'eye_gaze'].includes(f.criterion_id)
   );
 
   let priorityFocus =
     'All assessable side-view criteria met the supplied reference across detected repetitions.';
   if (failedFindings.length > 0) {
     const top = failedFindings[0];
-    priorityFocus = `${top.criterion_name} (${top.repetition_id} at ${formatTime(top.evidence.timestamp_s)}): ${top.actionable_feedback}`;
+    priorityFocus = `${top.criterion_name} (${top.repetition_id} at ${formatTime(top.timestamp_frame.timestamp_s)}): ${top.actionable_feedback}`;
   } else if (occludedFindings.length > 0) {
     const top = occludedFindings[0];
     priorityFocus = `Improve camera framing for ${top.criterion_name} (${top.repetition_id}): ${top.actionable_feedback}`;
@@ -812,8 +790,14 @@ export function evaluateSquatObservations(
   const limitations = [
     skill.disclaimer,
     'Measurements are reported in uncalibrated normalized frame/foot units and pixel space; no real-world centimetre conversion is claimed without camera calibration.',
-    'Stance width, toe angle, and knees-tracking-feet require a frontal or oblique camera perspective and default to Cannot assess on side-view clips.',
-    `Confidence gates (reliable >= ${skill.confidence_policy.reliable_min}, estimated >= ${skill.confidence_policy.estimated_min}) are prototype application settings, not thresholds from the reference document.`,
+    'Stance width & toe angle and knees-parallel-to-feet require a front or oblique camera view and default to Cannot assess on side-view clips.',
+    `Confidence thresholds (reliable >= ${skill.confidence_thresholds.reliable_min}, estimated >= ${skill.confidence_thresholds.estimated_min}) are application policy gates configured in squat_assessment_skill.json.`,
+  ];
+
+  const allowedStatuses: AssessmentStatus[] = [
+    'Meets standard',
+    'Does not meet standard',
+    'Cannot assess',
   ];
 
   const verificationChecks = [
@@ -823,34 +807,40 @@ export function evaluateSquatObservations(
       detail: `${repReports.length} complete rep(s) evaluated; ${observations.incompleteReps.length} incomplete rep(s) excluded from totals.`,
     },
     {
-      check: 'Every finding has allowed status & reference citation',
-      passed: allFindings.every(
-        (f) =>
-          ['MEETS_STANDARD', 'DOES_NOT_MEET_STANDARD', 'CANNOT_ASSESS'].includes(f.status) &&
+      check: 'Every finding satisfies exact 15-field audit JSON schema & strict statuses',
+      passed: allFindings.every((f) => {
+        const keys = Object.keys(f);
+        return (
+          keys.length === REQUIRED_FINDING_FIELDS.length &&
+          REQUIRED_FINDING_FIELDS.every((k) => k in f) &&
+          allowedStatuses.includes(f.status) &&
           f.source_reference.length > 0
-      ),
-      detail: `${allFindings.length} criterion findings verified against skill v${skill.version}.`,
+        );
+      }),
+      detail: `${allFindings.length} criterion findings verified against squat_assessment_skill.json v${skill.skill_version}.`,
     },
     {
       check: 'Frontal-only criteria gated to Cannot assess',
       passed: allFindings
-        .filter((f) => ['stance_width', 'toe_angle', 'knees_track_feet'].includes(f.criterion_id))
-        .every((f) => f.status === 'CANNOT_ASSESS'),
+        .filter((f) =>
+          ['stance_width_and_toe_angle', 'knees_parallel_to_feet'].includes(f.criterion_id)
+        )
+        .every((f) => f.status === 'Cannot assess'),
       detail: 'Side-view observability constraints strictly enforced.',
     },
     {
-      check: 'No uncalibrated centimetre claims or universal score',
+      check: 'No uncalibrated centimetre claims',
       passed: allFindings.every((f) =>
-        f.evidence.measurements.every((m) => m.unit !== 'cm' && m.unit !== 'mm')
+        f.measurements.every((m) => m.unit !== 'cm' && m.unit !== 'mm')
       ),
-      detail: 'All geometric observations remain in normalized or pixel units.',
+      detail: 'All geometric measurements remain in normalized or pixel units.',
     },
   ];
 
   const rawReport: AnalysisReport = {
     analysis_id: analysisId,
     skill_id: skill.skill_id,
-    skill_version: skill.version,
+    skill_version: skill.skill_version,
     assessment_disclaimer: skill.disclaimer,
     summary: {
       reps_detected: repReports.length,

@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
 import { ArrowRight, Check, KeyRound, Mail, ShieldAlert, Video } from 'lucide-react';
 import { apiClient, setAuthToken, type UserProfile } from '../lib/apiClient.ts';
-import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import {
+  isSupabaseAuthConfigured,
+  requestSupabaseEmailOtp,
+  verifySupabaseEmailOtp,
+} from '../lib/supabase.ts';
 import { PWAInstallButton } from './PWAInstallBanner.tsx';
 
 interface LandingPageProps {
@@ -15,13 +18,13 @@ const ASSESSMENT_MODEL_ROWS = [
     criterion: 'Squat depth',
     feasibility: 'Assessable when hip crease and top of patella are visible',
     evidence: 'Bottom frame hip & knee/patella landmarks',
-    source: 'Reference p.2 / Fig. 2-1; p.15',
+    source: 'Reference p.2 / Figure 2-1; p.15',
   },
   {
-    criterion: 'Bar over midfoot / path',
+    criterion: 'Bar over midfoot',
     feasibility: 'Assessable when barbell and full foot remain visible',
     evidence: 'Bar center and estimated midfoot across rep',
-    source: 'Reference pp.8-11 / Figs. 2-3 to 2-5',
+    source: 'Reference pp.8-11 / Figures 2-3 to 2-5',
   },
   {
     criterion: 'Back angle',
@@ -43,20 +46,20 @@ const ASSESSMENT_MODEL_ROWS = [
   },
   {
     criterion: 'Stance width & toe angle',
-    feasibility: 'Not observable from pure side view (Cannot assess)',
-    evidence: 'Requires frontal or overhead geometry',
+    feasibility: 'Not observable from pure side view (defaults to Cannot assess)',
+    evidence: 'Requires front or overhead geometry',
     source: 'Reference pp.14, 19-20',
   },
   {
     criterion: 'Knees parallel to feet',
-    feasibility: 'Not observable from pure side view (Cannot assess)',
-    evidence: 'Requires frontal or 45-degree oblique view',
+    feasibility: 'Not observable from pure side view (defaults to Cannot assess)',
+    evidence: 'Requires front or 45-degree oblique view',
     source: 'Reference pp.14, 22-23',
   },
   {
     criterion: 'Eye gaze',
-    feasibility: 'Usually unresolvable in ordinary gym video (Cannot assess)',
-    evidence: 'Visible face/eye orientation at high resolution',
+    feasibility: 'Defaults to Cannot assess unless face/eye resolution is verified',
+    evidence: 'Verified high-resolution face/eye landmarks',
     source: 'Reference pp.23-26',
   },
 ];
@@ -87,28 +90,39 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
     setErrorMsg(null);
     setInfoMsg(null);
 
-    if (!email.trim()) {
-      setErrorMsg('Enter your email address to receive a one-time verification code.');
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMsg('Enter a valid email address to receive a 6-digit verification code.');
       return;
     }
     if (!privacyAccepted) {
-      setErrorMsg('Confirm the privacy and private video retention notice before continuing.');
+      setErrorMsg('Accept the privacy and video retention notice before continuing.');
       return;
     }
 
     setLoading(true);
     try {
-      const resp = await apiClient.requestOtp(email.trim(), true);
-      setStep('otp');
-      setCooldownSec(resp.cooldownSeconds);
-      setInfoMsg(resp.message);
-      setPreviewCode(resp.deliveryMode === 'prototype_preview' && resp.previewCode ? resp.previewCode : null);
+      if (isSupabaseAuthConfigured) {
+        const resp = await requestSupabaseEmailOtp(trimmedEmail);
+        setStep('otp');
+        setCooldownSec(resp.cooldownSeconds);
+        setInfoMsg(resp.message);
+        setPreviewCode(null);
+      } else {
+        const resp = await apiClient.requestOtp(trimmedEmail, true);
+        setStep('otp');
+        setCooldownSec(resp.cooldownSeconds);
+        setInfoMsg(resp.message);
+        setPreviewCode(
+          resp.deliveryMode === 'prototype_preview' && resp.previewCode ? resp.previewCode : null
+        );
+      }
     } catch (err) {
       const apiErr = err as Error & { retryAfterSeconds?: number };
       if (apiErr.retryAfterSeconds) {
         setCooldownSec(apiErr.retryAfterSeconds);
       }
-      setErrorMsg(apiErr.message || 'Unable to send verification code.');
+      setErrorMsg(apiErr.message || 'Unable to send verification code right now.');
     } finally {
       setLoading(false);
     }
@@ -125,12 +139,25 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
 
     setLoading(true);
     try {
-      const resp = await apiClient.verifyOtp(email.trim(), otpCode.trim());
-      setAuthToken(resp.token);
-      setPreviewCode(null);
-      onAuthenticated(resp.profile);
+      if (isSupabaseAuthConfigured) {
+        const { accessToken } = await verifySupabaseEmailOtp(email.trim(), otpCode.trim());
+        setAuthToken(accessToken);
+        const { profile } = await apiClient.getMe();
+        setPreviewCode(null);
+        onAuthenticated(profile);
+      } else {
+        const resp = await apiClient.verifyOtp(email.trim(), otpCode.trim());
+        setAuthToken(resp.token);
+        setPreviewCode(null);
+        onAuthenticated(resp.profile);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Verification failed.');
+      setAuthToken(null);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Invalid or expired 6-digit verification code. Request a new code and try again.'
+      );
     } finally {
       setLoading(false);
     }
@@ -141,36 +168,25 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
     setErrorMsg(null);
     setLoading(true);
     try {
-      const resp = await apiClient.requestOtp(email.trim(), true);
-      setCooldownSec(resp.cooldownSeconds);
-      setInfoMsg('A fresh 6-digit single-use verification code has been issued.');
-      setPreviewCode(resp.deliveryMode === 'prototype_preview' && resp.previewCode ? resp.previewCode : null);
-      setOtpCode('');
+      if (isSupabaseAuthConfigured) {
+        const resp = await requestSupabaseEmailOtp(email.trim());
+        setCooldownSec(resp.cooldownSeconds);
+        setInfoMsg('If this email address is valid, a fresh 6-digit verification code has been sent.');
+        setPreviewCode(null);
+        setOtpCode('');
+      } else {
+        const resp = await apiClient.requestOtp(email.trim(), true);
+        setCooldownSec(resp.cooldownSeconds);
+        setInfoMsg('If this email address is valid, a fresh 6-digit single-use code has been issued.');
+        setPreviewCode(
+          resp.deliveryMode === 'prototype_preview' && resp.previewCode ? resp.previewCode : null
+        );
+        setOtpCode('');
+      }
     } catch (err) {
       const apiErr = err as Error & { retryAfterSeconds?: number };
       if (apiErr.retryAfterSeconds) setCooldownSec(apiErr.retryAfterSeconds);
-      setErrorMsg(apiErr.message || 'Unable to resend code.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleGoogleFallbackSignIn() {
-    setErrorMsg(null);
-    if (!privacyAccepted) {
-      setErrorMsg('Accept the privacy notice below before signing in.');
-      return;
-    }
-    setLoading(true);
-    try {
-      const result = await signInWithPopup(auth, googleAuthProvider);
-      const idToken = await result.user.getIdToken();
-      setAuthToken(idToken);
-      const { profile } = await apiClient.getMe();
-      onAuthenticated(profile);
-    } catch (err) {
-      setAuthToken(null);
-      setErrorMsg(err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.');
+      setErrorMsg(apiErr.message || 'Unable to resend code right now.');
     } finally {
       setLoading(false);
     }
@@ -182,7 +198,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
 
   return (
     <div className="min-h-screen bg-[#f2e8dc] text-[#1c1917]">
-      {/* Strict 3-Zone Top Bar Contract (compact h-14 on mobile) */}
+      {/* Strict 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[#d4c4b0] bg-[#f2e8dc]/95 backdrop-blur-md pt-safe">
         <div className="mx-auto flex h-14 md:h-auto max-w-[1320px] items-center justify-between gap-4 md:gap-8 px-4 sm:px-6 md:py-4">
           <a
@@ -241,7 +257,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                 <span aria-hidden="true">·</span>
                 <span>Deterministic Rule Engine</span>
                 <span aria-hidden="true">·</span>
-                <span>Citation-Backed Evidence</span>
+                <span>Skill v1.1.0</span>
               </div>
 
               <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-[#1c1917] leading-[1.08] max-w-xl">
@@ -249,10 +265,12 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
               </h1>
 
               <p className="text-base text-[#4a423b] leading-relaxed max-w-[60ch]">
-                Upload or record a side-view barbell squat clip to detect repetitions, inspect
-                tracked pose landmarks and barbell path overlays, and review per-rep conclusions
-                strictly cited to the supplied squat reference. When evidence is missing or
-                occluded, AI Squat Analysis reports <strong className="font-semibold text-[#1c1917]">Cannot assess</strong> instead of inventing a pass or fail.
+                Upload a side-view barbell squat MP4 or MOV clip to detect every repetition,
+                inspect synchronized pose landmark and barbell path overlays, and review per-rep
+                conclusions strictly cited to the 35-page squat reference. Whenever evidence is
+                occluded or out of frame, AI Squat Analysis reports{' '}
+                <strong className="font-semibold text-[#1c1917]">Cannot assess</strong> instead of
+                guessing pass or fail.
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -260,7 +278,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
               </div>
             </div>
 
-            {/* Passwordless Email OTP Gate */}
+            {/* Passwordless 6-Digit Email OTP Gate wired to Supabase Auth */}
             <div
               id="verify-access"
               className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-5 sm:p-6"
@@ -268,10 +286,12 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
               <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#e7dac9]">
                 <div>
                   <h2 className="font-display text-lg font-semibold text-[#1c1917]">
-                    Verify email to open workspace
+                    Sign in with 6-digit Email OTP
                   </h2>
                   <p className="text-xs text-[#5c534a] mt-0.5">
-                    Passwordless 6-digit single-use OTP · Private user-owned history
+                    {isSupabaseAuthConfigured
+                      ? 'Supabase Auth passwordless verification · Private user-owned history'
+                      : 'Passwordless 6-digit OTP · Add VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY to connect live Supabase Auth'}
                   </p>
                 </div>
                 <KeyRound className="h-5 w-5 text-[#c15334] shrink-0" aria-hidden="true" />
@@ -292,15 +312,15 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                 </div>
               )}
 
-              {previewCode && step === 'otp' && (
+              {previewCode && step === 'otp' && !isSupabaseAuthConfigured && (
                 <div className="mt-3 rounded-md bg-[#141210] px-4 py-3 text-[#f2e8dc]">
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="text-xs font-mono text-[#b6ff2e]">
-                        Prototype Preview Inbox (no external SMTP configured)
+                        Preview OTP Inbox (Supabase env vars not set)
                       </p>
                       <p className="text-xs text-[#d4c4b0] mt-0.5">
-                        Single-use code for {email} · Expires in 10 min · Never logged or stored in DB
+                        Single-use code for {email} · Expires in 10 min · Click to fill
                       </p>
                     </div>
                     <button
@@ -344,29 +364,20 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                       className="mt-0.5 h-4 w-4 rounded border-[#d4c4b0] accent-[#c15334]"
                     />
                     <span>
-                      I accept the privacy notice: uploaded videos are processed privately under my
-                      verified account, analysis records follow a 7-day prototype retention policy,
-                      and outputs are technique assessments—not medical advice.
+                      I accept the privacy notice: videos are processed in-browser under my private
+                      authenticated account, stored analysis summaries follow a 7-day retention
+                      policy, and outputs are reference-based technique checks—not medical advice.
                     </span>
                   </label>
 
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1">
+                  <div className="pt-1">
                     <button
                       type="submit"
                       disabled={loading}
                       className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl md:rounded-md bg-[#a84427] px-5 py-2.5 text-sm font-medium text-[#faf5ee] hover:bg-[#8f381f] active:scale-[0.98] disabled:opacity-60 transition-transform whitespace-nowrap"
                     >
-                      <span>{loading ? 'Sending code...' : 'Send 6-Digit Code'}</span>
+                      <span>{loading ? 'Sending 6-digit code...' : 'Send 6-Digit Email Code'}</span>
                       <ArrowRight className="h-4 w-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={handleGoogleFallbackSignIn}
-                      className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center rounded-xl md:rounded-md border border-[#d4c4b0] bg-[#f2e8dc] px-4 py-2.5 text-sm font-medium text-[#1c1917] hover:bg-[#e7dac9] active:scale-[0.98] disabled:opacity-60 transition-transform whitespace-nowrap"
-                    >
-                      Continue with Google
                     </button>
                   </div>
                 </form>
@@ -384,6 +395,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                           setOtpCode('');
                           setPreviewCode(null);
                           setErrorMsg(null);
+                          setInfoMsg(null);
                         }}
                         className="text-xs font-medium text-[#9f3e23] hover:underline"
                       >
@@ -394,6 +406,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                       id="otp-code"
                       type="text"
                       inputMode="numeric"
+                      autoComplete="one-time-code"
                       maxLength={6}
                       required
                       value={otpCode}
@@ -419,7 +432,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                       onClick={handleResendOtp}
                       className="text-xs font-mono text-[#5c534a] hover:text-[#1c1917] disabled:opacity-50"
                     >
-                      {cooldownSec > 0 ? `Resend available in ${cooldownSec}s` : 'Resend code'}
+                      {cooldownSec > 0 ? `Resend available in ${cooldownSec}s` : 'Resend 6-digit code'}
                     </button>
                   </div>
                 </form>
@@ -445,7 +458,6 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                 </div>
               )}
 
-              {/* Precision Overlay Callout Scrim */}
               <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#141210]/95 via-[#141210]/70 to-transparent p-6 text-[#f2e8dc]">
                 <div className="grid grid-cols-3 gap-4 border-t border-[#f2e8dc]/20 pt-4 font-mono text-xs">
                   <div>
@@ -457,8 +469,8 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
                     <div className="text-[#f2e8dc]/85 mt-0.5">Midfoot Plumbline</div>
                   </div>
                   <div>
-                    <div className="text-[#b6ff2e]">Confidence Gate</div>
-                    <div className="text-[#f2e8dc]/85 mt-0.5">Honest Fallback</div>
+                    <div className="text-[#b6ff2e]">Honest Gate</div>
+                    <div className="text-[#f2e8dc]/85 mt-0.5">Cannot Assess</div>
                   </div>
                 </div>
               </div>
@@ -466,7 +478,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
           </div>
         </section>
 
-        {/* Full-Width Recording Requirements Strip */}
+        {/* Recording Requirements Section (PRD Section 11) */}
         <section id="recording-guide" className="py-14 border-b border-[#d4c4b0]">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
             <div className="lg:col-span-5">
@@ -489,13 +501,13 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
 
             <div className="lg:col-span-7 space-y-6">
               <div>
-                <p className="text-xs font-mono text-[#9f3e23]">01. Recording Conditions</p>
+                <p className="text-xs font-mono text-[#9f3e23]">01. Recording Requirements</p>
                 <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#1c1917] mt-1">
-                  Supported side-view capture & prototype limits
+                  Side-on stable capture & upload limits
                 </h2>
                 <p className="text-sm text-[#4a423b] mt-2 leading-relaxed max-w-[65ch]">
-                  Accurate geometric assessment depends on unobstructed landmarks. If plates,
-                  uprights, or frame edges obscure required points, affected criteria automatically
+                  Reliable biomechanical evaluation requires unobstructed side-view landmarks. When
+                  plates, rack uprights, or frame edges obscure required points, affected criteria
                   return <strong className="font-medium text-[#1c1917]">Cannot assess</strong>.
                 </p>
               </div>
@@ -503,37 +515,40 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-5 pt-2 border-t border-[#d4c4b0]">
                 <div>
                   <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                    Camera position
+                    Side-on stable camera
                   </h3>
                   <p className="text-sm text-[#5c534a] mt-1">
-                    Side-on, stationary, and approximately level at hip height. No handheld panning.
+                    Place the camera stationary and level directly to your side at hip height. Avoid
+                    handheld panning or oblique angles.
                   </p>
                 </div>
                 <div>
                   <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                    Full body & barbell framing
+                    Full body, feet & barbell visible
                   </h3>
                   <p className="text-sm text-[#5c534a] mt-1">
-                    Keep head, torso, hips, knees, both feet, and the full barbell in frame for every rep.
+                    Keep head, torso, hips, knees, both feet on the floor, and the barbell sleeve
+                    clearly inside the frame throughout every rep.
                   </p>
                 </div>
                 <div>
                   <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                    Single athlete, clear lighting
+                    Good lighting · 1 athlete / 1 set
                   </h3>
                   <p className="text-sm text-[#5c534a] mt-1">
-                    One lifter and one set per clip. Avoid rack uprights or plates hiding the hip crease.
+                    Record one athlete performing one set in even lighting with clear contrast
+                    against the background.
                   </p>
                 </div>
                 <div>
                   <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                    Configured prototype limits
+                    Supported upload limits
                   </h3>
                   <p className="text-sm font-mono text-[#5c534a] mt-1">
-                    MP4 / MOV / WebM · Max 60 s · Max 200 MB
+                    MP4 / MOV · Max 60 seconds · Max 200 MB
                   </p>
                   <p className="text-xs text-[#6f655c] mt-0.5">
-                    Product limits configured for prototype processing, not standards from the reference.
+                    Unsupported codecs or empty/oversized clips are rejected with clear guidance.
                   </p>
                 </div>
               </div>
@@ -544,17 +559,19 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
         {/* Assessment Model Table */}
         <section id="assessment-model" className="py-14 border-b border-[#d4c4b0]">
           <div className="max-w-2xl mb-8">
-            <p className="text-xs font-mono text-[#9f3e23]">02. Document-Derived Assessment Model</p>
+            <p className="text-xs font-mono text-[#9f3e23]">02. Versioned Skill Model (v1.1.0)</p>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#1c1917] mt-1">
-              Every criterion links to its source and observability rule
+              Every criterion links to its exact reference citation
             </h2>
             <p className="text-sm text-[#4a423b] mt-2 leading-relaxed">
-              Rules live in an externalized, versioned YAML skill file separate from core code.
-              Evaluators can inspect, edit, and re-run deterministic checks without rewriting application logic.
+              Rules, confidence thresholds, and citations live in a standalone{' '}
+              <code className="font-mono text-xs bg-[#e7dac9] px-1.5 py-0.5 rounded">
+                squat_assessment_skill.json
+              </code>{' '}
+              file evaluated deterministically in code.
             </p>
           </div>
 
-          {/* Mobile Stacked Cards for Assessment Model */}
           <div className="space-y-3 md:hidden">
             {ASSESSMENT_MODEL_ROWS.map((row) => (
               <div
@@ -575,7 +592,6 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
             ))}
           </div>
 
-          {/* Desktop High-Density Table */}
           <div className="hidden md:block overflow-x-auto rounded-lg border border-[#d4c4b0] bg-[#faf5ee]">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
@@ -604,7 +620,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
           </div>
         </section>
 
-        {/* Explicit Limitations & Safety Boundaries */}
+        {/* Explicit Product Limitations */}
         <section id="limitations" className="py-14">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
             <div className="space-y-2">
@@ -616,27 +632,31 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
               </div>
               <p className="text-sm text-[#5c534a] leading-relaxed">
                 Outputs evaluate visible movement geometry strictly against the supplied barbell
-                squat reference. AI Squat Analysis does not diagnose injury, predict pain, or prescribe rehabilitation.
+                squat reference. AI Squat Analysis does not diagnose injury, predict pain, or
+                prescribe rehabilitation.
               </p>
             </div>
 
             <div className="space-y-2">
               <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                No universal score or uncalibrated cm
+                Side-view perspective limits
               </h3>
               <p className="text-sm text-[#5c534a] leading-relaxed">
-                No composite 0–100 score is fabricated. Pixel and normalized frame observations are
-                never converted to real-world centimetres unless physical calibration is provided.
+                Stance width, toe angle, and medial/lateral knee tracking require a frontal view and
+                always return <strong className="text-[#1c1917]">Cannot assess</strong> on side-view
+                footage. Uncalibrated video never claims centimetre precision.
               </p>
             </div>
 
             <div className="space-y-2">
               <h3 className="font-display text-base font-semibold text-[#1c1917]">
-                Deterministic conclusions win
+                Deterministic rules decide status
               </h3>
               <p className="text-sm text-[#5c534a] leading-relaxed">
-                Optional language-model explanations verbalize verified findings only. If a
-                narrative ever conflicts with the deterministic rule engine, the rule engine overrides it.
+                Every pass, fail, or Cannot assess status is decided deterministically in code from
+                tracked landmarks and{' '}
+                <code className="font-mono text-xs">squat_assessment_skill.json</code>. Optional
+                Gemini coaching text can never override a status.
               </p>
             </div>
           </div>
@@ -654,7 +674,7 @@ export function LandingPage({ onAuthenticated, sessionNotice }: LandingPageProps
             />
             <span>AI Squat Analysis · Evidence-Grounded Barbell Squat Assessment</span>
           </div>
-          <span className="font-mono">Private 7-day video retention</span>
+          <span className="font-mono">Skill v1.1.0 · Private 7-day retention</span>
         </div>
       </footer>
     </div>

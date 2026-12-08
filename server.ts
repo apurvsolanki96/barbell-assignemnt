@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import express from 'express';
@@ -20,6 +21,7 @@ import { groundNarrativeWithGemini } from './src/lib/geminiGrounding.ts';
 import { evaluateSquatObservations } from './src/lib/ruleEngine.ts';
 import {
   createOtpChallenge,
+  isSupabaseServerConfigured,
   issueSessionToken,
   OTP_POLICY,
   requireAuth,
@@ -28,14 +30,15 @@ import {
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import {
-  DEFAULT_SQUAT_SKILL_YAML,
+  DEFAULT_SQUAT_SKILL_JSON,
   getDefaultSkill,
-  parseAndValidateSkillYaml,
+  parseAndValidateSkillJson,
 } from './src/skills/defaultSquatSkill.ts';
 import {
   PipelineObservationsSchema,
   type AnalysisReport,
   type PipelineObservations,
+  type SkillDefinition,
 } from './src/types/assessment.ts';
 
 dotenv.config();
@@ -57,7 +60,7 @@ const OtpVerifySchema = z.object({
 
 const EvaluateRequestSchema = z.object({
   observations: PipelineObservationsSchema,
-  skillYaml: z.string().max(60000).optional(),
+  skillJson: z.string().max(60000).optional(),
   useGeminiNarrative: z.boolean().optional().default(true),
   isSample: z.boolean().optional().default(false),
   fileSizeBytes: z.number().int().nonnegative().optional(),
@@ -65,13 +68,32 @@ const EvaluateRequestSchema = z.object({
 });
 
 const ReEvaluateRequestSchema = z.object({
-  skillYaml: z.string().min(10).max(60000),
+  skillJson: z.string().min(10).max(60000),
   useGeminiNarrative: z.boolean().optional().default(false),
 });
 
 const SaveSkillSchema = z.object({
-  yamlContent: z.string().min(10).max(60000),
+  skillJson: z.string().min(10).max(60000),
 });
+
+/**
+ * Loads the external squat_assessment_skill.json from disk so edits to the
+ * standalone JSON skill file take effect immediately without changing core logic.
+ */
+function loadExternalSkillFromDisk(): SkillDefinition {
+  const skillPath = path.resolve(process.cwd(), 'squat_assessment_skill.json');
+  try {
+    const raw = fs.readFileSync(skillPath, 'utf8');
+    const parsed = parseAndValidateSkillJson(raw);
+    if (parsed.ok) {
+      return parsed.skill;
+    }
+    console.warn('External squat_assessment_skill.json validation warning:', parsed.error);
+  } catch {
+    // Fall back to bundled copy if unavailable
+  }
+  return getDefaultSkill();
+}
 
 async function dispatchOtpEmail(email: string, code: string): Promise<'email_sent' | 'prototype_preview'> {
   const resendKey = process.env.RESEND_API_KEY;
@@ -105,9 +127,15 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
-  // Health probe
+  // Health probe (never exposes secrets or credentials)
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'ai-squat-analysis' });
+    const skill = loadExternalSkillFromDisk();
+    res.json({
+      ok: true,
+      service: 'ai-squat-analysis',
+      skillVersion: skill.skill_version,
+      supabaseAuthConfigured: isSupabaseServerConfigured(),
+    });
   });
 
   // Serve exact installed MediaPipe WASM binaries locally (prevents CDN version mismatch)
@@ -118,7 +146,7 @@ async function startServer() {
     })
   );
 
-  // Cached proxy for MediaPipe Pose Landmarker model to avoid iframe CORS/network issues
+  // Cached proxy for MediaPipe Pose Landmarker model
   let cachedPoseModelBuffer: Buffer | null = null;
   app.get('/api/mediapipe/pose_landmarker.task', async (_req, res) => {
     try {
@@ -148,7 +176,7 @@ async function startServer() {
   });
 
   // =========================================================================
-  // AUTHENTICATION ROUTES (PRD §10.1 Passwordless Email OTP + Firebase Token)
+  // AUTHENTICATION ROUTES (Supabase Auth JWT + Prototype Email OTP Fallback)
   // =========================================================================
 
   app.post('/api/auth/otp/request', async (req, res) => {
@@ -172,7 +200,7 @@ async function startServer() {
 
     try {
       const deliveryMode = await dispatchOtpEmail(email, challenge.code);
-      // Generic response never reveals whether email already exists in database
+      // Generic response never reveals whether email already exists
       return res.json({
         ok: true,
         message: 'If this email address is valid, a 6-digit single-use verification code has been issued.',
@@ -180,7 +208,6 @@ async function startServer() {
         cooldownSeconds: challenge.cooldownSeconds,
         maxAttempts: OTP_POLICY.maxAttempts,
         deliveryMode,
-        // Ephemeral preview-only delivery when external SMTP/Resend is unconfigured; never logged or stored in DB
         ...(deliveryMode === 'prototype_preview' ? { previewCode: challenge.code } : {}),
       });
     } catch (err) {
@@ -206,10 +233,11 @@ async function startServer() {
     const { email, code } = parsed.data;
     const verification = verifyOtpChallenge(email, code);
     if (!verification.ok) {
+      // Non-enumerating messages: never reveal whether an account exists
       const messages: Record<typeof verification.errorCode, string> = {
-        OTP_EXPIRED: 'This verification code has expired or was already used. Request a new code.',
-        OTP_LOCKED: 'Maximum verification attempts reached. Request a new 6-digit code.',
-        OTP_INVALID: `Incorrect verification code. ${verification.attemptsRemaining} attempt(s) remaining.`,
+        OTP_EXPIRED: 'This verification code is invalid or expired. Request a new 6-digit code.',
+        OTP_LOCKED: 'Too many invalid attempts. Request a new 6-digit verification code.',
+        OTP_INVALID: `Invalid verification code. ${verification.attemptsRemaining} attempt(s) remaining.`,
       };
       return res.status(401).json({
         error: messages[verification.errorCode],
@@ -329,12 +357,12 @@ async function startServer() {
     }
 
     const ownerUserId = req.authUser!.userId;
-    const { observations, skillYaml, useGeminiNarrative, isSample, fileSizeBytes, mimeType } =
+    const { observations, skillJson, useGeminiNarrative, isSample, fileSizeBytes, mimeType } =
       parsed.data;
 
-    let skill = getDefaultSkill();
-    if (skillYaml) {
-      const skillResult = parseAndValidateSkillYaml(skillYaml);
+    let skill = loadExternalSkillFromDisk();
+    if (skillJson) {
+      const skillResult = parseAndValidateSkillJson(skillJson);
       if (!skillResult.ok) {
         return res.status(400).json({
           error: skillResult.error,
@@ -355,7 +383,7 @@ async function startServer() {
           filename: observations.videoMetadata.filename,
           status: 'failed',
           skillId: skill.skill_id,
-          skillVersion: skill.version,
+          skillVersion: skill.skill_version,
           durationS: observations.videoMetadata.durationS,
           fps: observations.videoMetadata.fps,
           width: observations.videoMetadata.width,
@@ -436,10 +464,10 @@ async function startServer() {
   app.post('/api/analyses/:analysisId/re-evaluate', requireAuth, async (req: AuthRequest, res) => {
     const parsed = ReEvaluateRequestSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Invalid skill YAML payload.' });
+      return res.status(400).json({ error: 'Invalid skill JSON payload.' });
     }
 
-    const skillCheck = parseAndValidateSkillYaml(parsed.data.skillYaml);
+    const skillCheck = parseAndValidateSkillJson(parsed.data.skillJson);
     if (!skillCheck.ok) {
       return res.status(400).json({ error: skillCheck.error, code: 'SKILL_CONFIG_ERROR' });
     }
@@ -470,7 +498,6 @@ async function startServer() {
         ? await groundNarrativeWithGemini(evaluated.report)
         : evaluated.report;
 
-      // Preserve prior analysis version and store new re-evaluated run (AI Spec §9)
       await saveAnalysis({
         analysisId: newAnalysisId,
         ownerUserId,
@@ -493,7 +520,6 @@ async function startServer() {
         completedAt: new Date(),
       });
 
-      // Compute diff vs prior report
       const previousReport = existing.reportJson as AnalysisReport | null;
       const diffs: Array<{
         repId: string;
@@ -560,8 +586,9 @@ async function startServer() {
   app.get('/api/skills', requireAuth, async (req: AuthRequest, res) => {
     try {
       const revisions = await listSkillVersionsForUser(req.authUser!.userId);
+      const diskSkill = loadExternalSkillFromDisk();
       return res.json({
-        defaultYaml: DEFAULT_SQUAT_SKILL_YAML,
+        defaultJson: JSON.stringify(diskSkill, null, 2) || DEFAULT_SQUAT_SKILL_JSON,
         revisions,
       });
     } catch (err) {
@@ -574,10 +601,10 @@ async function startServer() {
   app.post('/api/skills', requireAuth, async (req: AuthRequest, res) => {
     const parsed = SaveSkillSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Invalid YAML payload.' });
+      return res.status(400).json({ error: 'Invalid skill JSON payload.' });
     }
 
-    const validated = parseAndValidateSkillYaml(parsed.data.yamlContent);
+    const validated = parseAndValidateSkillJson(parsed.data.skillJson);
     if (!validated.ok) {
       return res.status(400).json({ error: validated.error, code: 'SKILL_INVALID' });
     }
@@ -586,8 +613,8 @@ async function startServer() {
       const saved = await saveSkillVersionForUser({
         ownerUserId: req.authUser!.userId,
         skillId: validated.skill.skill_id,
-        version: validated.skill.version,
-        yamlContent: parsed.data.yamlContent,
+        version: validated.skill.skill_version,
+        yamlContent: parsed.data.skillJson,
       });
       return res.json({ ok: true, revision: saved, parsedSkill: validated.skill });
     } catch (err) {
@@ -608,8 +635,7 @@ async function startServer() {
         .map((r) => r.processingTimeMs ?? 0)
         .filter((t) => t > 0)
         .sort((a, b) => a - b);
-      const medianMs =
-        times.length > 0 ? times[Math.floor(times.length / 2)] : 0;
+      const medianMs = times.length > 0 ? times[Math.floor(times.length / 2)] : 0;
 
       let totalFindings = 0;
       let totalCannotAssess = 0;
@@ -631,14 +657,13 @@ async function startServer() {
         if (report) {
           for (const rep of report.repetitions) {
             for (const f of rep.findings) {
-              if (f.status === 'CANNOT_ASSESS') {
+              if (f.status === 'Cannot assess') {
                 const reason =
-                  f.criterion_id === 'stance_width' ||
-                  f.criterion_id === 'toe_angle' ||
-                  f.criterion_id === 'knees_track_feet'
-                    ? 'Side-view geometry limitation (frontal required)'
+                  f.criterion_id === 'stance_width_and_toe_angle' ||
+                  f.criterion_id === 'knees_parallel_to_feet'
+                    ? 'Side-view geometry limitation (frontal view required)'
                     : f.criterion_id === 'eye_gaze'
-                      ? 'Insufficient face/eye resolution'
+                      ? 'Unverified face/eye resolution'
                       : f.uncertainty_reason ?? 'Low landmark or bar confidence';
                 cannotAssessReasons.set(reason, (cannotAssessReasons.get(reason) ?? 0) + 1);
               }

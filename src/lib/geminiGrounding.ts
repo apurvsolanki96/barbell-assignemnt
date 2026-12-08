@@ -1,15 +1,15 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { AnalysisReport } from '../types/assessment.ts';
 
-const SYSTEM_INSTRUCTION = `You are the Evidence-Grounded Squat Assessment Agent. Your task is to verbalize already-evaluated side-view barbell squat repetition findings strictly against the supplied, versioned squat skill and structured movement evidence.
+const SYSTEM_INSTRUCTION = `You are the Evidence-Grounded Squat Assessment Narrator. Your ONLY job is to turn already-evaluated deterministic side-view barbell squat findings into concise coaching prose.
 
 Rules you MUST obey:
-1. The deterministic rule outputs provided in the input JSON are authoritative. NEVER change, override, or contradict any finding's status (MEETS_STANDARD, DOES_NOT_MEET_STANDARD, or CANNOT_ASSESS).
-2. Preserve every source citation and reference page/section accurately. Do not invent thresholds, requirements, or generic internet fitness rules.
+1. Deterministic rule outcomes in the input JSON are 100% authoritative. NEVER change, override, or contradict any finding's status ("Meets standard", "Does not meet standard", or "Cannot assess").
+2. Preserve every source_reference citation accurately. Never invent thresholds, rules, or generic internet fitness advice.
 3. Never invent landmarks, timestamps, measurements, confidence values, or real-world centimetre conversions.
-4. Distinguish tracked estimates from anatomical ground truth (e.g. "The tracked hip estimate appears below the tracked knee/patella level at 00:02.20").
+4. Distinguish tracked estimates from anatomical ground truth (e.g. "At 00:02.20, the tracked hip estimate appears below the tracked patella level").
 5. Keep every explanation under three sentences and actionable_feedback to one clear, reference-supported cue.
-6. Never diagnose injury, claim medical safety, or use shaming or absolute words like "perfectly safe", "dangerous", "guaranteed", or "injury-proof".`;
+6. Never diagnose injury, predict pain, or use absolute claims like "perfectly safe", "dangerous", or "injury-proof".`;
 
 let sharedAi: GoogleGenAI | null = null;
 
@@ -58,7 +58,6 @@ export async function groundNarrativeWithGemini(
     };
   }
 
-  // Send compact validated findings ONLY (never raw video or unvalidated claims)
   const compactPayload = {
     analysis_id: deterministicReport.analysis_id,
     skill_version: deterministicReport.skill_version,
@@ -74,9 +73,9 @@ export async function groundNarrativeWithGemini(
         criterion_name: f.criterion_name,
         source_reference: f.source_reference,
         status: f.status,
-        timestamp_s: f.evidence.timestamp_s,
-        observations: f.evidence.observations,
-        measurements: f.evidence.measurements,
+        timestamp_frame: f.timestamp_frame,
+        observations: f.observations,
+        measurements: f.measurements,
         confidence: f.confidence,
         uncertainty_reason: f.uncertainty_reason,
         deterministic_explanation: f.explanation,
@@ -88,7 +87,7 @@ export async function groundNarrativeWithGemini(
   try {
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
-      contents: `Convert these validated deterministic squat assessment findings into concise, plain-language explanations and single-cue actionable feedback without altering any status, measurement, or citation.\n\n${JSON.stringify(compactPayload)}`,
+      contents: `Convert these already-evaluated deterministic squat findings into concise explanations and single-cue actionable feedback without altering any status, measurement, or citation.\n\n${JSON.stringify(compactPayload)}`,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -138,10 +137,10 @@ export async function groundNarrativeWithGemini(
         const candidate = lookup.get(key);
         if (!candidate) return finding;
 
-        // Consistency check: deterministic rule engine ALWAYS wins if LLM status conflicts
+        // Deterministic status ALWAYS wins; LLM can never override pass/fail/cannot-assess
         if (candidate.status !== finding.status) {
           conflictNotes.push(
-            `Status conflict detected on ${finding.repetition_id}/${finding.criterion_id} (LLM proposed ${candidate.status}, deterministic engine enforced ${finding.status}). Deterministic outcome retained.`
+            `Status conflict intercepted on ${finding.repetition_id}/${finding.criterion_id} (LLM proposed "${candidate.status}", deterministic engine enforced "${finding.status}").`
           );
           return finding;
         }
@@ -190,8 +189,8 @@ export async function groundNarrativeWithGemini(
           passed: conflictNotes.length === 0,
           detail:
             conflictNotes.length === 0
-              ? 'Gemini narrative verified 100% consistent with deterministic rule statuses.'
-              : `${conflictNotes.length} status conflict(s) intercepted and overridden by deterministic rule engine.`,
+              ? 'Gemini narrative verified 100% consistent with deterministic statuses.'
+              : `${conflictNotes.length} status conflict(s) intercepted and overridden by deterministic engine.`,
         },
       ],
     };

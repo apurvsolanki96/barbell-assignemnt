@@ -1,6 +1,6 @@
 import crypto from 'crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { NextFunction, Request, Response } from 'express';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import { upsertProfile } from '../db/repository.ts';
 
 // Ephemeral server signing key (fallback generated in-memory per process if SESSION_SECRET unset)
@@ -11,7 +11,32 @@ const SESSION_SECRET =
 
 const OTP_SECRET = crypto.randomBytes(32).toString('hex');
 
-// PRD Section 10.1 Configurable Prototype Security Policy (not reference requirements)
+// Lazy server-side Supabase Auth verifier (reads env vars, never hardcoded)
+let cachedSupabaseVerifier: SupabaseClient | null | undefined;
+function getSupabaseServerVerifier(): SupabaseClient | null {
+  if (cachedSupabaseVerifier !== undefined) {
+    return cachedSupabaseVerifier;
+  }
+  const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+  if (/^https?:\/\/.+/.test(url) && anonKey.length > 0) {
+    cachedSupabaseVerifier = createClient(url, anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  } else {
+    cachedSupabaseVerifier = null;
+  }
+  return cachedSupabaseVerifier;
+}
+
+export function isSupabaseServerConfigured(): boolean {
+  return getSupabaseServerVerifier() !== null;
+}
+
+// PRD Section 10.1 Configurable Prototype Security Policy
 export const OTP_POLICY = {
   codeLength: 6,
   expiryMs: 10 * 60 * 1000, // 10 minutes
@@ -31,13 +56,12 @@ interface OtpChallenge {
 
 // Ephemeral in-memory OTP challenge store: OTP codes are NEVER logged or stored in PostgreSQL
 const otpChallenges = new Map<string, OtpChallenge>();
-// Revoked session jti set so logout immediately invalidates active sessions
 const revokedSessions = new Map<string, number>();
 
 export interface AuthenticatedUser {
   userId: string;
   email: string;
-  authMethod: 'email_otp' | 'google_firebase';
+  authMethod: 'supabase_otp' | 'email_otp' | 'google_firebase';
   sessionId?: string;
 }
 
@@ -88,7 +112,6 @@ export function createOtpChallenge(email: string):
     attempts: 0,
   });
 
-  // Periodic cleanup of expired challenges
   for (const [key, ch] of otpChallenges.entries()) {
     if (ch.expiresAt < now) {
       otpChallenges.delete(key);
@@ -141,7 +164,6 @@ export function verifyOtpChallenge(
     return { ok: false, errorCode: 'OTP_INVALID', attemptsRemaining: remaining };
   }
 
-  // Single-use: consume immediately upon verification
   otpChallenges.delete(normalized);
   return {
     ok: true,
@@ -227,14 +249,14 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({
-      error: 'Authentication required. Please verify your email OTP or sign in to continue.',
+      error: 'Authentication required. Sign in with your 6-digit email verification code.',
       code: 'UNAUTHORIZED',
     });
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
 
-  // Path 1: Passwordless Email OTP session token
+  // Path 1: Prototype server-issued OTP session token (used only when Supabase Auth is not configured)
   if (token.startsWith('otp.')) {
     const session = verifySessionToken(token);
     if (!session) {
@@ -252,21 +274,34 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
     return next();
   }
 
-  // Path 2: Verified Firebase ID Token
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    const email = decoded.email ?? `${decoded.uid}@users.local`;
-    const profile = await upsertProfile(decoded.uid, email, 'google_firebase');
-    req.authUser = {
-      userId: profile.userId,
-      email: profile.email,
-      authMethod: 'google_firebase',
-    };
-    return next();
-  } catch {
-    return res.status(401).json({
-      error: 'Invalid or expired authentication token.',
-      code: 'INVALID_TOKEN',
-    });
+  // Path 2: Authoritative Supabase Auth JWT verification via supabase.auth.getUser(token)
+  const supabaseVerifier = getSupabaseServerVerifier();
+  if (supabaseVerifier) {
+    try {
+      const { data, error } = await supabaseVerifier.auth.getUser(token);
+      if (error || !data.user?.id || !data.user.email) {
+        return res.status(401).json({
+          error: 'Invalid or expired Supabase session. Please verify your email again.',
+          code: 'INVALID_TOKEN',
+        });
+      }
+      const profile = await upsertProfile(data.user.id, data.user.email, 'supabase_otp');
+      req.authUser = {
+        userId: profile.userId,
+        email: profile.email,
+        authMethod: 'supabase_otp',
+      };
+      return next();
+    } catch {
+      return res.status(401).json({
+        error: 'Unable to verify authentication session.',
+        code: 'INVALID_TOKEN',
+      });
+    }
   }
+
+  return res.status(401).json({
+    error: 'Invalid or expired authentication token.',
+    code: 'INVALID_TOKEN',
+  });
 };

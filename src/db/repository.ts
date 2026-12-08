@@ -5,7 +5,7 @@ import { analyses, profiles, skillVersions, videoAssets } from './schema.ts';
 export async function upsertProfile(
   userId: string,
   email: string,
-  authMethod: 'email_otp' | 'google_firebase' = 'email_otp'
+  authMethod: 'supabase_otp' | 'email_otp' | 'google_firebase' = 'supabase_otp'
 ) {
   try {
     const normalizedEmail = email.trim().toLowerCase();

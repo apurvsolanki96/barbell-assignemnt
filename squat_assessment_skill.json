@@ -1,0 +1,168 @@
+{
+  "skill_id": "barbell_squat_side_view",
+  "skill_version": "1.1.0",
+  "name": "Side-View Barbell Squat Assessment Skill",
+  "reference_document": "Supplied 35-Page Barbell Squat Reference (PRD v1.1)",
+  "disclaimer": "Technique assessment grounded strictly in the supplied barbell squat reference. This is not medical advice, injury prediction, or rehabilitation guidance.",
+  "confidence_thresholds": {
+    "policy_note": "Prototype engineering confidence gates configured in external skill policy; not thresholds stated in the squat reference.",
+    "reliable_min": 0.75,
+    "estimated_min": 0.5,
+    "bar_track_continuity_min": 0.65,
+    "side_view_min": 0.65
+  },
+  "criteria": [
+    {
+      "criterion_id": "squat_depth",
+      "criterion_name": "Squat depth (hip crease below top of patella)",
+      "enabled": true,
+      "side_view_observability": "assessable",
+      "source_reference": "Reference p.2 / Figure 2-1; p.15",
+      "required_landmarks": ["hip", "knee"],
+      "requires_bar_track": false,
+      "rule_summary": "At the bottom position of the squat, the hip crease / hip-joint estimate must descend below the horizontal level of the top of the patella. Do not substitute knee flexion angle alone.",
+      "enforce_pass_fail": true,
+      "parameters": {
+        "min_hip_below_patella_norm": 0.005
+      },
+      "supported_cues": {
+        "meets": "Maintain this controlled descent to below-parallel depth on subsequent repetitions.",
+        "does_not_meet": "Continue descending at the bottom until the hip crease visibly drops below the top of the patella.",
+        "cannot_assess": "Record from an unobstructed side angle so the hip crease and knee remain clearly visible at the bottom position."
+      }
+    },
+    {
+      "criterion_id": "bar_over_midfoot",
+      "criterion_name": "Bar over midfoot & vertical bar path",
+      "enabled": true,
+      "side_view_observability": "assessable",
+      "source_reference": "Reference pp.8-11 / Figures 2-3 to 2-5",
+      "required_landmarks": ["ankle", "heel", "footIndex"],
+      "requires_bar_track": true,
+      "rule_summary": "The barbell center should remain vertically aligned over the estimated midfoot throughout descent and ascent. Report deviation in normalized foot-length and uncalibrated pixel units without claiming centimetres.",
+      "enforce_pass_fail": true,
+      "parameters": {
+        "max_deviation_foot_ratio": 0.65
+      },
+      "supported_cues": {
+        "meets": "Keep balanced pressure across the whole foot to preserve this vertical bar path over midfoot.",
+        "does_not_meet": "Keep the barbell balanced directly over the middle of the foot rather than drifting forward or backward.",
+        "cannot_assess": "Ensure the entire foot and barbell sleeve remain clearly framed and unobstructed throughout the repetition."
+      }
+    },
+    {
+      "criterion_id": "back_angle",
+      "criterion_name": "Back angle (torso inclination)",
+      "enabled": true,
+      "side_view_observability": "contextual_observation",
+      "source_reference": "Reference pp.9-11; pp.22-23",
+      "required_landmarks": ["shoulder", "hip"],
+      "requires_bar_track": false,
+      "rule_summary": "Measure torso-to-floor inclination at the bottom position. Reference illustrates ~45 degrees contextually depending on bar position and anthropometry rather than a single universal cutoff; flag extreme horizontal collapse or excessive upright deviation only when configured.",
+      "enforce_pass_fail": false,
+      "parameters": {
+        "contextual_reference_deg": 45,
+        "custom_min_deg": 30,
+        "custom_max_deg": 68
+      },
+      "supported_cues": {
+        "meets": "Torso inclination at the bottom is logged as a contextual observation consistent with bar placement and anthropometry.",
+        "does_not_meet": "Set a stable torso angle early in the descent so the bar stays balanced over the midfoot.",
+        "cannot_assess": "Keep shoulder and hip landmarks clearly visible against a contrasting background to measure torso inclination."
+      }
+    },
+    {
+      "criterion_id": "hip_drive",
+      "criterion_name": "Hip drive out of the bottom",
+      "enabled": true,
+      "side_view_observability": "partially_assessable",
+      "source_reference": "Reference pp.22-23",
+      "required_landmarks": ["hip", "shoulder"],
+      "requires_bar_track": false,
+      "rule_summary": "During initial ascent out of the bottom position, the hips should drive upward without excessive premature collapse of the torso angle. Requires continuous high-confidence hip and shoulder tracking.",
+      "enforce_pass_fail": true,
+      "parameters": {
+        "max_torso_collapse_deg": 12,
+        "min_initial_hip_rise_norm": 0.015
+      },
+      "supported_cues": {
+        "meets": "Continue initiating ascent by driving the hips upward while holding your back angle steady.",
+        "does_not_meet": "Drive the hips straight up out of the bottom while keeping the torso braced against forward collapse.",
+        "cannot_assess": "Hip drive requires continuous, unobstructed hip and shoulder tracking through the bottom-to-ascent transition."
+      }
+    },
+    {
+      "criterion_id": "feet_flat",
+      "criterion_name": "Feet flat on the floor",
+      "enabled": true,
+      "side_view_observability": "conditional",
+      "source_reference": "Reference p.22",
+      "required_landmarks": ["heel", "footIndex", "ankle"],
+      "requires_bar_track": false,
+      "rule_summary": "Heel and forefoot must remain planted flat on the floor throughout the repetition. Assessable only when the full foot and floor line remain uncropped and clearly visible.",
+      "enforce_pass_fail": true,
+      "parameters": {
+        "max_heel_lift_norm": 0.018
+      },
+      "supported_cues": {
+        "meets": "Foot contact remains flat and stable across both heel and forefoot throughout the repetition.",
+        "does_not_meet": "Keep weight balanced evenly across the entire foot so neither the heel nor forefoot lifts off the floor.",
+        "cannot_assess": "Frame the entire foot and floor contact line clearly without cropping or rack obstruction."
+      }
+    },
+    {
+      "criterion_id": "stance_width_and_toe_angle",
+      "criterion_name": "Stance width & toe angle (~shoulder-width, ~30 deg out)",
+      "enabled": true,
+      "side_view_observability": "not_observable_side_view",
+      "source_reference": "Reference pp.14, 19-20",
+      "required_landmarks": [],
+      "requires_bar_track": false,
+      "rule_summary": "Shoulder-width stance spacing and outward toe angle (~30 degrees) require a frontal or overhead camera perspective and must default to Cannot assess on side-view recordings.",
+      "enforce_pass_fail": false,
+      "parameters": {},
+      "supported_cues": {
+        "meets": "Stance width and outward toe angle match the supplied frontal reference.",
+        "does_not_meet": "Set heels near shoulder width with toes turned outward roughly 30 degrees.",
+        "cannot_assess": "Record an additional front or oblique 45-degree view to evaluate stance width and toe angle."
+      }
+    },
+    {
+      "criterion_id": "knees_parallel_to_feet",
+      "criterion_name": "Knees track parallel to feet",
+      "enabled": true,
+      "side_view_observability": "not_observable_side_view",
+      "source_reference": "Reference pp.14, 22-23",
+      "required_landmarks": [],
+      "requires_bar_track": false,
+      "rule_summary": "Medial/lateral knee tracking parallel to the line of the feet requires a frontal or oblique view and must default to Cannot assess on pure side-view recordings.",
+      "enforce_pass_fail": false,
+      "parameters": {},
+      "supported_cues": {
+        "meets": "Knees track parallel to the feet throughout descent and ascent.",
+        "does_not_meet": "Push the knees out in line with the toes throughout the squat.",
+        "cannot_assess": "Supply a front or 45-degree oblique camera view to verify whether knees track parallel to the feet."
+      }
+    },
+    {
+      "criterion_id": "eye_gaze",
+      "criterion_name": "Eye gaze direction",
+      "enabled": true,
+      "side_view_observability": "conditional",
+      "source_reference": "Reference pp.23-26",
+      "required_landmarks": ["ear", "eye"],
+      "requires_bar_track": false,
+      "rule_summary": "Eye gaze direction is only assessable when face and eye resolution are verified at high confidence and adequate video resolution; defaults to Cannot assess in ordinary full-body gym footage.",
+      "enforce_pass_fail": true,
+      "parameters": {
+        "min_face_landmark_confidence": 0.9,
+        "min_video_height_px": 1080
+      },
+      "supported_cues": {
+        "meets": "Head and eye line remain steady toward a fixed low-forward focal point.",
+        "does_not_meet": "Fix your gaze on a steady point slightly ahead on the floor rather than craning upward.",
+        "cannot_assess": "Eye gaze cannot be verified reliably from full-body side-view video resolution."
+      }
+    }
+  ]
+}

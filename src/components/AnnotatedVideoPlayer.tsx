@@ -45,7 +45,6 @@ export function AnnotatedVideoPlayer({
 }: AnnotatedVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sampleBgRef = useRef<HTMLImageElement | null>(null);
 
   const [currentTimeS, setCurrentTimeS] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -53,26 +52,20 @@ export function AnnotatedVideoPlayer({
   const [showPose, setShowPose] = useState(true);
   const [showDepthLine, setShowDepthLine] = useState(true);
   const [showBarPath, setShowBarPath] = useState(true);
-  const [showLabels, setShowLabels] = useState(false);
+  const [showLabels, setShowLabels] = useState(true);
 
   const durationS = observations.videoMetadata.durationS;
   const videoWidth = Math.max(1, observations.videoMetadata.width);
   const videoHeight = Math.max(1, observations.videoMetadata.height);
   const canvasWidth = 960;
-  const canvasHeight = Math.max(320, Math.min(1280, Math.round((canvasWidth * videoHeight) / videoWidth)));
-  const isSyntheticSample = !videoObjectUrl;
+  const canvasHeight = Math.max(
+    320,
+    Math.min(1280, Math.round((canvasWidth * videoHeight) / videoWidth))
+  );
+  const isTrackOnlyPlayback = !videoObjectUrl;
   const currentFrame = findNearestFrame(observations.frames, currentTimeS);
 
-  // Preload documentary studio reference backdrop for synthetic sample playback
-  useEffect(() => {
-    const img = new Image();
-    img.src = '/src/assets/images/sample_squat_bottom_1796703708440.jpg';
-    img.onload = () => {
-      sampleBgRef.current = img;
-    };
-  }, []);
-
-  // Seek when parent clicks a finding timestamp or rep marker
+  // Seek video & overlay canvas whenever a rep or finding timestamp is clicked
   useEffect(() => {
     if (seekTargetS === null || !Number.isFinite(seekTargetS)) return;
     const clamped = Math.max(0, Math.min(durationS, seekTargetS));
@@ -84,11 +77,11 @@ export function AnnotatedVideoPlayer({
     setIsPlaying(false);
   }, [seekTargetS, durationS]);
 
-  // Playback loop for synthetic sample mode OR syncing real <video> element
+  // Synchronized RAF playback loop
   useEffect(() => {
     if (!isPlaying) return;
 
-    if (!isSyntheticSample && videoRef.current) {
+    if (!isTrackOnlyPlayback && videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
       videoRef.current.play().catch(() => setIsPlaying(false));
       let rafId = 0;
@@ -109,7 +102,6 @@ export function AnnotatedVideoPlayer({
       };
     }
 
-    // Synthetic sample real-time clock playback
     let lastTs = performance.now();
     let rafId = 0;
     const step = (now: number) => {
@@ -127,7 +119,7 @@ export function AnnotatedVideoPlayer({
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isSyntheticSample, playbackRate, durationS]);
+  }, [isPlaying, isTrackOnlyPlayback, playbackRate, durationS]);
 
   // Draw synchronized biomechanical overlay onto <canvas>
   useEffect(() => {
@@ -140,12 +132,9 @@ export function AnnotatedVideoPlayer({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // If playing a built-in evaluation sample (no raw MP4 objectUrl), draw clean dark biomechanical stage
-    if (isSyntheticSample) {
+    if (isTrackOnlyPlayback) {
       ctx.fillStyle = '#141210';
       ctx.fillRect(0, 0, w, h);
-
-      // Subtle architectural grid
       ctx.strokeStyle = 'rgba(242, 232, 220, 0.06)';
       ctx.lineWidth = 1;
       for (let gx = 0; gx < w; gx += 48) {
@@ -160,39 +149,9 @@ export function AnnotatedVideoPlayer({
         ctx.lineTo(w, gy);
         ctx.stroke();
       }
-
-      // Platform floor line
-      const floorY =
-        observations.videoMetadata.samplePreset === 'difficult_occluded' ? h * 0.985 : h * 0.885;
-      ctx.strokeStyle = 'rgba(193, 83, 52, 0.55)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(w * 0.12, floorY);
-      ctx.lineTo(w * 0.88, floorY);
-      ctx.stroke();
-
-      // Rack upright silhouettes
-      ctx.fillStyle = 'rgba(242, 232, 220, 0.08)';
-      ctx.fillRect(w * 0.34, h * 0.12, 10, floorY - h * 0.12);
-      ctx.fillRect(w * 0.68, h * 0.12, 10, floorY - h * 0.12);
-
-      // In difficult sample, illustrate foreground plate/rack occlusion zone
-      if (observations.videoMetadata.samplePreset === 'difficult_occluded' && currentFrame) {
-        const bx = currentFrame.bar.x * w;
-        const by = currentFrame.bar.y * h;
-        ctx.save();
-        ctx.fillStyle = 'rgba(193, 83, 52, 0.18)';
-        ctx.strokeStyle = 'rgba(193, 83, 52, 0.5)';
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.arc(bx - 42, by + 95, 58, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#f2e8dc';
-        ctx.font = '11px "JetBrains Mono", monospace';
-        ctx.fillText('Near-plate occlusion zone', bx - 115, by + 170);
-        ctx.restore();
-      }
+      ctx.fillStyle = 'rgba(242, 232, 220, 0.65)';
+      ctx.font = '12px "JetBrains Mono", monospace';
+      ctx.fillText('Saved landmark replay (original local video file is kept private on device)', 18, 28);
     }
 
     if (!currentFrame) return;
@@ -207,13 +166,13 @@ export function AnnotatedVideoPlayer({
     const toe = pt(lm.footIndex);
     const ear = pt(lm.ear);
 
-    // 1. Midfoot plumbline & Bar Path Ribbon
+    // 1. Midfoot plumbline & Smoothed Barbell Path
     if (showBarPath) {
       const { midfootX } = computeMidfootX(currentFrame);
       const footReliable = lm.heel.visibility >= 0.5 && lm.footIndex.visibility >= 0.5;
       if (footReliable) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(242, 232, 220, 0.45)';
+        ctx.strokeStyle = 'rgba(242, 232, 220, 0.5)';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([6, 5]);
         ctx.beginPath();
@@ -223,15 +182,17 @@ export function AnnotatedVideoPlayer({
         ctx.restore();
 
         if (showLabels) {
-          ctx.fillStyle = 'rgba(242, 232, 220, 0.78)';
+          ctx.fillStyle = 'rgba(242, 232, 220, 0.82)';
           ctx.font = '11px "JetBrains Mono", monospace';
           ctx.fillText('MIDFOOT PLUMBLINE', midfootX * w + 6, h * 0.15);
         }
       }
 
-      // Draw continuous barbell path up to current frame (only reliable frames)
       const pathFrames = observations.frames.filter(
-        (f) => f.timestampS <= currentFrame.timestampS && f.bar.method !== 'unavailable' && f.bar.confidence >= 0.65
+        (f) =>
+          f.timestampS <= currentFrame.timestampS &&
+          f.bar.method !== 'unavailable' &&
+          f.bar.confidence >= 0.65
       );
       if (pathFrames.length > 1) {
         ctx.save();
@@ -248,30 +209,30 @@ export function AnnotatedVideoPlayer({
         ctx.restore();
       }
 
-      // Current barbell sleeve marker
       if (currentFrame.bar.method !== 'unavailable' && currentFrame.bar.confidence >= 0.5) {
         const bx = currentFrame.bar.x * w;
         const by = currentFrame.bar.y * h;
         const plateR = (currentFrame.bar.radiusNorm ?? 0.065) * Math.min(w, h);
+        const barReliable = currentFrame.bar.confidence >= 0.75;
         ctx.save();
-        ctx.strokeStyle = currentFrame.bar.confidence >= 0.75 ? '#b6ff2e' : '#c15334';
+        ctx.strokeStyle = barReliable ? '#b6ff2e' : '#c15334';
         ctx.lineWidth = 2;
-        if (currentFrame.bar.confidence < 0.75) ctx.setLineDash([4, 4]);
+        if (!barReliable) ctx.setLineDash([4, 4]);
         ctx.beginPath();
         ctx.arc(bx, by, plateR, 0, Math.PI * 2);
         ctx.stroke();
 
-        ctx.fillStyle = currentFrame.bar.confidence >= 0.75 ? '#b6ff2e' : '#c15334';
+        ctx.fillStyle = barReliable ? '#b6ff2e' : '#c15334';
         ctx.beginPath();
         ctx.arc(bx, by, 5, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
 
         if (showLabels) {
-          ctx.fillStyle = currentFrame.bar.confidence >= 0.75 ? '#b6ff2e' : '#f2a186';
+          ctx.fillStyle = barReliable ? '#b6ff2e' : '#f2a186';
           ctx.font = '11px "JetBrains Mono", monospace';
           ctx.fillText(
-            `BAR ${Math.round(currentFrame.bar.confidence * 100)}%`,
+            `BAR ${Math.round(currentFrame.bar.confidence * 100)}%${!barReliable ? ' (low)' : ''}`,
             bx + plateR + 6,
             by + 4
           );
@@ -279,7 +240,7 @@ export function AnnotatedVideoPlayer({
       } else if (showLabels) {
         ctx.fillStyle = '#f2a186';
         ctx.font = '11px "JetBrains Mono", monospace';
-        ctx.fillText('BAR TRACK UNAVAILABLE (LOW CONFIDENCE)', 18, 28);
+        ctx.fillText('BAR TRACK: CANNOT ASSESS (BELOW CONFIDENCE GATE)', 18, isTrackOnlyPlayback ? 48 : 28);
       }
     }
 
@@ -310,7 +271,7 @@ export function AnnotatedVideoPlayer({
         ctx.font = '11px "JetBrains Mono", monospace';
         const depthText =
           !hipReliable || !kneeReliable
-            ? 'PATELLA LINE (OCCLUDED)'
+            ? 'PATELLA LINE (LOW CONF)'
             : belowParallel
               ? 'HIP BELOW PATELLA'
               : 'HIP ABOVE PATELLA';
@@ -318,7 +279,7 @@ export function AnnotatedVideoPlayer({
       }
     }
 
-    // 3. Pose Skeleton & Landmarks
+    // 3. Pose Skeleton & Landmarks with explicit observed vs estimated/low-confidence indicators
     if (showPose) {
       const drawSegment = (
         a: { x: number; y: number },
@@ -358,8 +319,18 @@ export function AnnotatedVideoPlayer({
       ];
 
       for (const j of joints) {
-        const reliable = j.vis >= 0.75;
+        const reliable = j.vis >= 0.75 && j.source === 'observed';
         ctx.save();
+        if (!reliable) {
+          // Outer dashed halo marks estimated / low-confidence landmarks
+          ctx.strokeStyle = '#c15334';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.arc(j.pos.x, j.pos.y, 9.5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
         ctx.fillStyle = reliable ? '#b6ff2e' : '#c15334';
         ctx.strokeStyle = '#141210';
         ctx.lineWidth = 2;
@@ -369,17 +340,19 @@ export function AnnotatedVideoPlayer({
         ctx.stroke();
         ctx.restore();
 
-        if (showLabels && ['SHOULDER', 'HIP', 'KNEE', 'ANKLE'].includes(j.label)) {
+        if (showLabels && ['SHOULDER', 'HIP', 'KNEE', 'ANKLE', 'HEEL', 'TOE'].includes(j.label)) {
           ctx.fillStyle = reliable ? '#f2e8dc' : '#f29e82';
           ctx.font = '10px "JetBrains Mono", monospace';
-          const tag = `${j.label} ${Math.round(j.vis * 100)}%${j.source === 'estimated' ? ' (est)' : ''}`;
-          ctx.fillText(tag, j.pos.x - 86, j.pos.y - 8);
+          const tag = `${j.label} ${Math.round(j.vis * 100)}%${!reliable ? ' (est/low)' : ''}`;
+          const offsetX = j.label === 'HEEL' ? -92 : j.label === 'TOE' ? 12 : -96;
+          const offsetY = j.label === 'HEEL' || j.label === 'TOE' ? 14 : -8;
+          ctx.fillText(tag, j.pos.x + offsetX, j.pos.y + offsetY);
         }
       }
     }
   }, [
     currentFrame,
-    isSyntheticSample,
+    isTrackOnlyPlayback,
     observations,
     showBarPath,
     showDepthLine,
@@ -464,7 +437,7 @@ export function AnnotatedVideoPlayer({
                 ? 'bg-[#f2e8dc]/20 text-[#f2e8dc]'
                 : 'bg-[#f2e8dc]/10 text-[#a09386] hover:bg-[#f2e8dc]/20'
             }`}
-            title="Toggle confidence labels"
+            title="Toggle landmark confidence labels"
           >
             <Eye className="h-3.5 w-3.5" />
             <span>Labels</span>
@@ -496,11 +469,13 @@ export function AnnotatedVideoPlayer({
         />
       </div>
 
-      {/* Live Frame Metrics Strip */}
+      {/* Live Frame Metrics & Overlay Legend */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-[#f2e8dc]/15 bg-[#1b1815] px-4 py-2.5 font-mono text-xs tabular-nums">
         <div>
-          <span className="text-[#9e9184] block text-[11px]">Time</span>
-          <span className="text-[#f2e8dc]">{formatClock(currentTimeS)}</span>
+          <span className="text-[#9e9184] block text-[11px]">Time / Frame</span>
+          <span className="text-[#f2e8dc]">
+            {formatClock(currentTimeS)} {currentFrame ? `(f${currentFrame.frameIndex})` : ''}
+          </span>
         </div>
         <div>
           <span className="text-[#9e9184] block text-[11px]">Depth Position</span>
@@ -512,9 +487,12 @@ export function AnnotatedVideoPlayer({
             }
           >
             {currentFrame
-              ? currentFrame.landmarks.hip.y - currentFrame.landmarks.knee.y >= 0.005
-                ? 'Below parallel'
-                : 'Above parallel'
+              ? currentFrame.landmarks.hip.visibility < 0.75 ||
+                currentFrame.landmarks.knee.visibility < 0.75
+                ? 'Low confidence'
+                : currentFrame.landmarks.hip.y - currentFrame.landmarks.knee.y >= 0.005
+                  ? 'Below patella'
+                  : 'Above patella'
               : '—'}
           </span>
         </div>
@@ -525,19 +503,30 @@ export function AnnotatedVideoPlayer({
           </span>
         </div>
         <div>
-          <span className="text-[#9e9184] block text-[11px]">Bar Path</span>
+          <span className="text-[#9e9184] block text-[11px]">Bar Track</span>
           <span
             className={
-              currentFrame && currentFrame.bar.confidence >= 0.65
+              currentFrame && currentFrame.bar.confidence >= 0.75
                 ? 'text-[#b6ff2e]'
                 : 'text-[#e07a5f]'
             }
           >
             {currentFrame && currentFrame.bar.method !== 'unavailable'
-              ? 'Tracked'
-              : 'Not visible'}
+              ? `${Math.round(currentFrame.bar.confidence * 100)}% (${currentFrame.bar.source})`
+              : 'Cannot assess'}
           </span>
         </div>
+      </div>
+
+      <div className="px-4 py-1.5 bg-[#141210] border-t border-[#f2e8dc]/10 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#9e9184]">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rounded-full bg-[#b6ff2e]" />
+          Observed reliable (&ge;75%)
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rounded-full bg-[#c15334]" />
+          Estimated / low confidence (&lt;75%)
+        </span>
       </div>
 
       {/* Scrubber with Repetition Bottom Markers */}

@@ -3,9 +3,13 @@ import {
   Activity,
   AlertTriangle,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Code2,
+  Copy,
+  Download,
   HelpCircle,
   History,
   Play,
@@ -27,8 +31,8 @@ import {
   REFERENCE_SQUAT_VIDEO_URL,
   VIDEO_LIMITS,
   type PipelineProgress,
+  type ProcessingStage,
 } from '../lib/videoPipeline.ts';
-import { DEFAULT_SQUAT_SKILL_YAML } from '../skills/defaultSquatSkill.ts';
 import type {
   AnalysisReport,
   AssessmentStatus,
@@ -45,13 +49,20 @@ interface DashboardWorkspaceProps {
 
 type WorkspaceTab = 'workspace' | 'history';
 type StatusFilter = 'ALL' | AssessmentStatus;
+type JsonViewMode = 'findings_15' | 'full_report';
 
 const NON_SIDE_VIEW_CRITERIA = new Set([
-  'stance_width',
-  'toe_angle',
-  'knees_track_feet',
+  'stance_width_and_toe_angle',
+  'knees_parallel_to_feet',
   'eye_gaze',
 ]);
+
+const PROCESSING_STEPS: Array<{ id: ProcessingStage; label: string }> = [
+  { id: 'validating', label: 'Validating' },
+  { id: 'uploading', label: 'Uploading' },
+  { id: 'processing', label: 'Processing' },
+  { id: 'completed', label: 'Completed' },
+];
 
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -60,7 +71,7 @@ function formatTime(sec: number): string {
 }
 
 function StatusDisplay({ status }: { status: AssessmentStatus }) {
-  if (status === 'MEETS_STANDARD') {
+  if (status === 'Meets standard') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold text-[#385200]">
         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -68,11 +79,11 @@ function StatusDisplay({ status }: { status: AssessmentStatus }) {
       </span>
     );
   }
-  if (status === 'DOES_NOT_MEET_STANDARD') {
+  if (status === 'Does not meet standard') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold text-[#9f3e23]">
         <XCircle className="h-3.5 w-3.5 shrink-0" />
-        <span>Needs work</span>
+        <span>Does not meet standard</span>
       </span>
     );
   }
@@ -100,7 +111,12 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
   const [seekTargetS, setSeekTargetS] = useState<number | null>(null);
   const [showUnobservable, setShowUnobservable] = useState(false);
 
-  // Upload & processing pipeline state
+  // Inspect Analysis JSON Drawer state (PRD FR-10)
+  const [showJsonDrawer, setShowJsonDrawer] = useState(false);
+  const [jsonViewMode, setJsonViewMode] = useState<JsonViewMode>('findings_15');
+  const [jsonCopied, setJsonCopied] = useState(false);
+
+  // Upload & processing pipeline state (explicit 5 states)
   const [pipelineProgress, setPipelineProgress] = useState<PipelineProgress | null>(null);
   const [pipelineError, setPipelineError] = useState<string | null>(null);
 
@@ -115,7 +131,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
       const analysesRes = await apiClient.listAnalyses();
       setHistory(analysesRes.analyses);
     } catch {
-      // Handled via session expiry or individual views
+      // Handled via unauthorized callback
     } finally {
       setLoadingHistory(false);
     }
@@ -141,14 +157,13 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
     isSample: boolean
   ) {
     setPipelineProgress({
-      stage: 'evaluating',
+      stage: 'processing',
       percent: 90,
-      detail: 'Evaluating squat form and preparing per-rep feedback...',
+      detail: 'Evaluating extracted observations deterministically against squat_assessment_skill.json...',
     });
 
     const res = await apiClient.evaluateObservations({
       observations,
-      skillYaml: DEFAULT_SQUAT_SKILL_YAML,
       useGeminiNarrative: true,
       isSample,
       fileSizeBytes,
@@ -169,9 +184,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
     setPipelineProgress({
       stage: 'completed',
       percent: 100,
-      detail: `Analysis complete — ${res.report.summary.reps_detected} rep${
+      detail: `Completed — ${res.report.summary.reps_detected} repetition${
         res.report.summary.reps_detected === 1 ? '' : 's'
-      } checked.`,
+      } assessed (skill v${res.report.skill_version}).`,
     });
     await refreshUserData();
   }
@@ -195,6 +210,8 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Video analysis failed.';
       setPipelineError(message);
+      setActiveReport(null);
+      setActiveObservations(null);
       setPipelineProgress({
         stage: 'failed',
         percent: 100,
@@ -239,7 +256,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
         );
         return;
       }
-      if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
+      if (videoObjectUrl && videoObjectUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(videoObjectUrl);
+      }
       setVideoObjectUrl(analysis.isSample ? REFERENCE_SQUAT_VIDEO_URL : null);
       setActiveAnalysisId(analysis.analysisId);
       setActiveReport(analysis.reportJson);
@@ -287,7 +306,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
   }, [activeReport, activeRepId]);
 
   const { primaryFindings, nonSideViewFindings } = useMemo(() => {
-    if (!currentRepReport) return { primaryFindings: [] as Finding[], nonSideViewFindings: [] as Finding[] };
+    if (!currentRepReport) {
+      return { primaryFindings: [] as Finding[], nonSideViewFindings: [] as Finding[] };
+    }
     const all = currentRepReport.findings;
     if (statusFilter !== 'ALL') {
       return {
@@ -308,9 +329,44 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
       .map((f) => f.message);
   }, [activeObservations]);
 
+  const formattedAuditJson = useMemo(() => {
+    if (!activeReport) return '';
+    if (jsonViewMode === 'findings_15') {
+      const flatFindings = activeReport.repetitions.flatMap((r) => r.findings);
+      return JSON.stringify(flatFindings, null, 2);
+    }
+    return JSON.stringify(activeReport, null, 2);
+  }, [activeReport, jsonViewMode]);
+
+  async function handleCopyJson() {
+    if (!formattedAuditJson) return;
+    try {
+      await navigator.clipboard.writeText(formattedAuditJson);
+      setJsonCopied(true);
+      window.setTimeout(() => setJsonCopied(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
+
+  function handleDownloadJson() {
+    if (!formattedAuditJson || !activeReport) return;
+    const blob = new Blob([formattedAuditJson], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeReport.analysis_id}_${jsonViewMode}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   function jumpToFinding(finding: Finding) {
-    setSeekTargetS(finding.evidence.timestamp_s + Math.random() * 0.0001);
+    setSeekTargetS(finding.timestamp_frame.timestamp_s + Math.random() * 0.0001);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function jumpToTimestamp(sec: number) {
+    setSeekTargetS(sec + Math.random() * 0.0001);
   }
 
   const isBusy =
@@ -323,11 +379,11 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
 
   return (
     <div className="min-h-screen bg-[#f2e8dc] text-[#1c1917] flex flex-col">
-      {/* Hidden native inputs: Rear-camera video capture + File library upload */}
+      {/* Hidden native inputs: MP4 / MOV upload & camera capture */}
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"
+        accept="video/mp4,video/quicktime,.mp4,.mov"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -338,7 +394,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
       <input
         ref={cameraInputRef}
         type="file"
-        accept="video/*"
+        accept="video/mp4,video/quicktime,.mp4,.mov"
         capture="environment"
         className="hidden"
         onChange={(e) => {
@@ -413,10 +469,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
         {/* ================================================================= */}
         {activeTab === 'workspace' && (
           <div className="space-y-6">
-            {/* Compact Upload Action Bar (shown when an analysis is active or running) */}
+            {/* Compact Upload Action Bar + Explicit 5-State Processing Indicator */}
             {(activeReport || pipelineProgress || pipelineError) && (
               <section className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-4 sm:p-5">
-                {/* Mobile Controls */}
                 <div className="grid grid-cols-2 gap-2.5 md:hidden">
                   <button
                     type="button"
@@ -438,7 +493,6 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                   </button>
                 </div>
 
-                {/* Desktop Controls */}
                 <div className="hidden md:flex items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
                     <button
@@ -448,84 +502,146 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                       className="min-h-[42px] inline-flex items-center gap-2 rounded-md bg-[#a84427] px-5 py-2 text-sm font-medium text-[#faf5ee] hover:bg-[#8f381f] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                     >
                       <Upload className="h-4 w-4" />
-                      <span>Upload New Video</span>
+                      <span>Upload MP4 / MOV</span>
                     </button>
                     <span className="text-xs font-mono text-[#5c534a]">
-                      Side-view MP4, MOV, or WebM · Max {VIDEO_LIMITS.maxDurationS}s
+                      Side-view MP4 or MOV · Max {VIDEO_LIMITS.maxDurationS}s / 200 MB
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={handleRunReferenceVideo}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-md border border-[#d4c4b0] bg-[#f2e8dc] px-3.5 py-2 text-xs font-medium text-[#1c1917] hover:bg-[#e7dac9] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <PlayCircle className="h-3.5 w-3.5 text-[#385200]" />
-                    <span>Try Reference Video</span>
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    {activeReport && (
+                      <button
+                        type="button"
+                        onClick={() => setShowJsonDrawer(true)}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 rounded-md border border-[#141210] bg-[#141210] px-3.5 py-2 text-xs font-mono font-medium text-[#b6ff2e] hover:bg-[#2a2521] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Code2 className="h-3.5 w-3.5" />
+                        <span>Inspect Analysis JSON</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={handleRunReferenceVideo}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 rounded-md border border-[#d4c4b0] bg-[#f2e8dc] px-3.5 py-2 text-xs font-medium text-[#1c1917] hover:bg-[#e7dac9] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <PlayCircle className="h-3.5 w-3.5 text-[#385200]" />
+                      <span>Try Reference Video</span>
+                    </button>
+                  </div>
                 </div>
 
-                {/* Processing Progress */}
-                {pipelineProgress && pipelineProgress.stage !== 'completed' && (
-                  <div className="mt-4 pt-3.5 border-t border-[#e7dac9] space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-xs font-mono">
-                      <span className="text-[#1c1917] font-medium truncate">
-                        {pipelineProgress.detail}
-                      </span>
-                      <span className="tabular-nums text-[#5c534a] shrink-0">
+                {/* Explicit Processing State Indicator: validating -> uploading -> processing -> completed | failed */}
+                {pipelineProgress && (
+                  <div className="mt-4 pt-3.5 border-t border-[#e7dac9] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        {PROCESSING_STEPS.map((st, idx) => {
+                          const stageOrder: Record<ProcessingStage, number> = {
+                            validating: 0,
+                            uploading: 1,
+                            processing: 2,
+                            completed: 3,
+                            failed: -1,
+                          };
+                          const currentRank = stageOrder[pipelineProgress.stage];
+                          const isCurrent = pipelineProgress.stage === st.id;
+                          const isDone =
+                            pipelineProgress.stage !== 'failed' && currentRank > idx;
+
+                          return (
+                            <span
+                              key={st.id}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                                isCurrent
+                                  ? 'bg-[#141210] text-[#b6ff2e] border-[#141210] font-semibold'
+                                  : isDone
+                                    ? 'bg-[#b6ff2e]/25 text-[#385200] border-[#385200]/30'
+                                    : 'bg-[#f2e8dc] text-[#7a6f64] border-[#d4c4b0]'
+                              }`}
+                            >
+                              {isDone && <Check className="h-3 w-3" />}
+                              <span>{st.label}</span>
+                            </span>
+                          );
+                        })}
+                        {pipelineProgress.stage === 'failed' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#c15334] text-[#faf5ee] border-[#c15334] font-semibold">
+                            <XCircle className="h-3 w-3" />
+                            <span>Failed</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <span className="font-mono text-xs tabular-nums text-[#5c534a] shrink-0">
                         {pipelineProgress.percent}%
                       </span>
                     </div>
-                    <div className="h-2 w-full rounded-full bg-[#e7dac9] overflow-hidden">
-                      <div
-                        style={{ width: `${pipelineProgress.percent}%` }}
-                        className={`h-full transition-all duration-200 ${
-                          pipelineProgress.stage === 'failed' ? 'bg-[#c15334]' : 'bg-[#141210]'
-                        }`}
-                      />
+
+                    <div className="text-xs font-mono text-[#4a423b] truncate">
+                      {pipelineProgress.detail}
                     </div>
+
+                    {pipelineProgress.stage !== 'completed' && (
+                      <div className="h-2 w-full rounded-full bg-[#e7dac9] overflow-hidden">
+                        <div
+                          style={{ width: `${pipelineProgress.percent}%` }}
+                          className={`h-full transition-all duration-200 ${
+                            pipelineProgress.stage === 'failed' ? 'bg-[#c15334]' : 'bg-[#141210]'
+                          }`}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {pipelineError && (
                   <div
                     role="alert"
-                    className="mt-4 rounded-xl md:rounded-md border border-[#c15334]/40 bg-[#c15334]/10 px-4 py-3 text-sm text-[#9f3e23]"
+                    className="mt-4 rounded-xl md:rounded-md border border-[#c15334]/40 bg-[#c15334]/10 px-4 py-3 text-sm text-[#9f3e23] space-y-1.5"
                   >
-                    <strong className="font-semibold">Could not complete check:</strong>{' '}
-                    {pipelineError}
+                    <div>
+                      <strong className="font-semibold">Analysis stopped ({pipelineProgress?.stage ?? 'failed'}):</strong>{' '}
+                      {pipelineError}
+                    </div>
+                    <p className="text-xs text-[#6f3320]">
+                      Recording checklist: side-on stationary camera · full body, feet, and barbell
+                      in frame · good lighting · 1 athlete starting and finishing standing upright ·
+                      H.264 MP4 or MOV (&le;60s, &le;200 MB).
+                    </p>
                   </div>
                 )}
               </section>
             )}
 
-            {/* Clean Empty State with Live Looping Reference Video */}
+            {/* Empty State with Live Looping Reference Video */}
             {!activeReport || !activeObservations ? (
               <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-                {/* Left: Clean Upload & Framing Instructions */}
                 <div className="lg:col-span-5 rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-6 sm:p-7 flex flex-col justify-between gap-6">
                   <div className="space-y-4">
                     <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#1c1917] leading-tight">
                       Check your side-view squat
                     </h1>
                     <p className="text-sm text-[#4a423b] leading-relaxed">
-                      Upload a short side-angle clip of your barbell squat to track depth, bar path
-                      over midfoot, torso alignment, and foot balance for every rep.
+                      Upload a side-angle MP4 or MOV clip to segment repetitions, track pose
+                      landmarks and barbell path, and evaluate every criterion deterministically
+                      against <code className="font-mono text-xs">squat_assessment_skill.json</code>.
                     </p>
 
                     <div className="space-y-2.5 pt-2 border-t border-[#e7dac9] text-sm text-[#4a423b]">
                       <div className="flex items-start gap-2.5">
                         <span className="font-mono text-xs text-[#9f3e23] mt-0.5">01</span>
-                        <span>Place the camera level and directly to your side.</span>
+                        <span>Place a stationary camera level and directly to your side.</span>
                       </div>
                       <div className="flex items-start gap-2.5">
                         <span className="font-mono text-xs text-[#9f3e23] mt-0.5">02</span>
-                        <span>Keep your full body, feet, and barbell plates inside the frame.</span>
+                        <span>Keep full body, both feet on floor, and barbell plates inside frame.</span>
                       </div>
                       <div className="flex items-start gap-2.5">
                         <span className="font-mono text-xs text-[#9f3e23] mt-0.5">03</span>
-                        <span>Start and finish standing upright (MP4, MOV, or WebM · up to 60s).</span>
+                        <span>1 athlete, 1 set · MP4 or MOV · Max 60s / 200 MB.</span>
                       </div>
                     </div>
                   </div>
@@ -539,7 +655,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl md:rounded-md bg-[#a84427] px-5 py-2.5 text-sm font-medium text-[#faf5ee] hover:bg-[#8f381f] active:scale-[0.98] disabled:opacity-50 transition-all"
                       >
                         <Upload className="h-4 w-4 shrink-0" />
-                        <span>Upload Squat Video</span>
+                        <span>Upload MP4 / MOV Video</span>
                       </button>
 
                       <button
@@ -560,12 +676,11 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                       className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl md:rounded-md border border-[#d4c4b0] bg-[#f2e8dc] px-4 py-2 text-sm font-medium text-[#1c1917] hover:bg-[#e7dac9] active:scale-[0.98] disabled:opacity-50 transition-all"
                     >
                       <Play className="h-4 w-4 text-[#385200] shrink-0" />
-                      <span>Run Check on Reference Video</span>
+                      <span>Run Real Check on Reference Video</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Right: Live Looping Reference Video Preview */}
                 <div className="lg:col-span-7 rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#141210] overflow-hidden flex flex-col">
                   <div className="relative flex-1 min-h-[260px] bg-[#141210]">
                     <video
@@ -578,9 +693,11 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                     />
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#141210]/90 via-[#141210]/45 to-transparent p-5 flex flex-wrap items-end justify-between gap-3">
                       <div>
-                        <p className="font-mono text-xs text-[#b6ff2e]">How it works · Reference Example</p>
+                        <p className="font-mono text-xs text-[#b6ff2e]">
+                          How it works · Reference Side-View Clip
+                        </p>
                         <p className="text-sm text-[#f2e8dc] mt-0.5">
-                          Clear side-profile setup with full feet, hips, and barbell in frame
+                          Clear side-profile framing with full feet, hips, and barbell visible
                         </p>
                       </div>
                       <button
@@ -599,13 +716,23 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
             ) : (
               /* Active Assessment View */
               <div className="space-y-5">
-                {/* Clean Summary Strip */}
+                {/* Summary Strip */}
                 <section className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-4 sm:p-5">
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
                     <div className="lg:col-span-7 space-y-1">
-                      <h2 className="font-display text-base sm:text-lg font-bold text-[#1c1917]">
-                        Priority Focus
-                      </h2>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-display text-base sm:text-lg font-bold text-[#1c1917]">
+                          Priority Focus
+                        </h2>
+                        <button
+                          type="button"
+                          onClick={() => setShowJsonDrawer(true)}
+                          className="md:hidden inline-flex items-center gap-1 rounded-lg bg-[#141210] px-2.5 py-1 text-[11px] font-mono text-[#b6ff2e]"
+                        >
+                          <Code2 className="h-3.5 w-3.5" />
+                          <span>Inspect JSON</span>
+                        </button>
+                      </div>
                       <p className="text-sm text-[#4a423b] leading-relaxed">
                         {activeReport.summary.priority_focus}
                       </p>
@@ -625,13 +752,13 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-[#9f3e23]">Needs work</div>
+                        <div className="text-[11px] text-[#9f3e23]">Does not meet</div>
                         <div className="text-xl sm:text-2xl font-bold text-[#9f3e23]">
                           {activeReport.summary.does_not_meet}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-[#5c534a]">N/A</div>
+                        <div className="text-[11px] text-[#5c534a]">Cannot assess</div>
                         <div className="text-xl sm:text-2xl font-bold text-[#5c534a]">
                           {activeReport.summary.cannot_assess}
                         </div>
@@ -640,7 +767,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                   </div>
                 </section>
 
-                {/* Main Split: Annotated Video Player | Clean Per-Rep Findings */}
+                {/* Main Split: Synchronized Video Player | Per-Rep Findings */}
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                   <div className="xl:col-span-7 space-y-4">
                     <AnnotatedVideoPlayer
@@ -652,11 +779,10 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                       onSelectRep={(repId) => setActiveRepId(repId)}
                     />
 
-                    {/* Only surface real camera/framing warnings when present */}
                     {framingWarnings.length > 0 && (
                       <div className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-4 space-y-2">
                         <h3 className="font-display text-sm font-semibold text-[#1c1917]">
-                          Camera & Framing Notes
+                          Camera & Tracking Notes
                         </h3>
                         <ul className="space-y-1.5 text-xs text-[#9f3e23]">
                           {framingWarnings.map((w, i) => (
@@ -670,51 +796,54 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                     )}
                   </div>
 
-                  {/* Right Column: Clean Per-Rep Findings */}
+                  {/* Right Column: Rep Selector + Per-Rep Findings */}
                   <div className="xl:col-span-5 space-y-4">
-                    {/* Rep Selector */}
-                    {activeReport.repetitions.length > 1 && (
-                      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar snap-x pb-1">
-                        {activeReport.repetitions.map((rep) => {
-                          const selected = currentRepReport?.rep_id === rep.rep_id;
-                          return (
+                    {/* Always show detected rep segments with clickable Start / Bottom / End seek */}
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar snap-x pb-1">
+                      {activeReport.repetitions.map((rep) => {
+                        const selected = currentRepReport?.rep_id === rep.rep_id;
+                        return (
+                          <div
+                            key={rep.rep_id}
+                            className={`snap-start shrink-0 rounded-xl md:rounded-md px-3.5 py-2 border transition-colors ${
+                              selected
+                                ? 'bg-[#141210] text-[#f2e8dc] border-[#141210]'
+                                : 'bg-[#faf5ee] text-[#1c1917] border-[#d4c4b0]'
+                            }`}
+                          >
                             <button
-                              key={rep.rep_id}
                               type="button"
                               onClick={() => {
                                 setActiveRepId(rep.rep_id);
-                                setSeekTargetS(rep.bottom_time_s + Math.random() * 0.0001);
+                                jumpToTimestamp(rep.bottom_time_s);
                               }}
-                              className={`snap-start shrink-0 min-h-[48px] rounded-xl md:rounded-md px-3.5 py-2 text-left transition-transform active:scale-[0.98] border ${
-                                selected
-                                  ? 'bg-[#141210] text-[#f2e8dc] border-[#141210]'
-                                  : 'bg-[#faf5ee] text-[#1c1917] border-[#d4c4b0] hover:bg-[#e7dac9]'
-                              }`}
+                              className="text-left block w-full"
                             >
                               <div className="font-mono text-xs font-semibold">
                                 {rep.rep_id.replace('rep_', 'Rep ')}
                               </div>
                               <div
-                                className={`font-mono text-[11px] tabular-nums ${
+                                className={`font-mono text-[11px] tabular-nums mt-0.5 ${
                                   selected ? 'text-[#b6ff2e]' : 'text-[#5c534a]'
                                 }`}
                               >
-                                Bottom {formatTime(rep.bottom_time_s)}
+                                {formatTime(rep.start_time_s)} → {formatTime(rep.bottom_time_s)} →{' '}
+                                {formatTime(rep.end_time_s)}
                               </div>
                             </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                          </div>
+                        );
+                      })}
+                    </div>
 
                     {/* Status Filter */}
                     <div className="flex items-center gap-1 overflow-x-auto no-scrollbar rounded-xl md:rounded-md bg-[#e7dac9] p-1 text-xs">
                       {(
                         [
                           { id: 'ALL', label: 'All' },
-                          { id: 'MEETS_STANDARD', label: 'Meets' },
-                          { id: 'DOES_NOT_MEET_STANDARD', label: 'Needs work' },
-                          { id: 'CANNOT_ASSESS', label: 'Cannot assess' },
+                          { id: 'Meets standard', label: 'Meets standard' },
+                          { id: 'Does not meet standard', label: 'Does not meet' },
+                          { id: 'Cannot assess', label: 'Cannot assess' },
                         ] as const
                       ).map((opt) => (
                         <button
@@ -732,7 +861,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                       ))}
                     </div>
 
-                    {/* Assessed Side-View Findings */}
+                    {/* Side-View Findings */}
                     <div className="space-y-3 xl:max-h-[640px] xl:overflow-y-auto xl:pr-1">
                       {primaryFindings.length === 0 ? (
                         <div className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-6 text-center text-sm text-[#5c534a]">
@@ -742,7 +871,8 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         primaryFindings.map((finding) => (
                           <article
                             key={`${finding.repetition_id}-${finding.criterion_id}`}
-                            className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-4 space-y-2.5"
+                            onClick={() => jumpToFinding(finding)}
+                            className="cursor-pointer rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] hover:border-[#c15334]/60 p-4 space-y-2.5 transition-colors"
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div>
@@ -760,6 +890,12 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                               {finding.explanation}
                             </p>
 
+                            {finding.status === 'Cannot assess' && finding.uncertainty_reason && (
+                              <p className="text-xs font-mono text-[#7a6453] bg-[#f2e8dc] rounded px-2.5 py-1.5">
+                                Uncertainty: {finding.uncertainty_reason}
+                              </p>
+                            )}
+
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2.5 border-t border-[#e7dac9]">
                               <p className="text-xs text-[#4a423b]">
                                 <strong className="text-[#1c1917]">Cue:</strong>{' '}
@@ -767,17 +903,20 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                               </p>
                               <button
                                 type="button"
-                                onClick={() => jumpToFinding(finding)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  jumpToFinding(finding);
+                                }}
                                 className="min-h-[40px] sm:min-h-[30px] inline-flex items-center justify-center rounded-xl md:rounded-md bg-[#f2e8dc] sm:bg-transparent px-3 sm:px-0 font-mono text-xs font-semibold text-[#9f3e23] active:scale-[0.98] sm:hover:underline whitespace-nowrap shrink-0"
                               >
-                                Jump to {formatTime(finding.evidence.timestamp_s)}
+                                Jump to {formatTime(finding.timestamp_frame.timestamp_s)}
                               </button>
                             </div>
                           </article>
                         ))
                       )}
 
-                      {/* Collapsible Non-Side-View Criteria */}
+                      {/* Collapsible Non-Side-View Criteria (Cannot assess) */}
                       {nonSideViewFindings.length > 0 && (
                         <div className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee]/70 overflow-hidden">
                           <button
@@ -786,7 +925,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                             className="w-full min-h-[44px] flex items-center justify-between gap-2 px-4 py-2.5 text-xs font-medium text-[#5c534a] hover:text-[#1c1917] transition-colors"
                           >
                             <span>
-                              Not observable from side view ({nonSideViewFindings.length})
+                              Cannot assess from side view ({nonSideViewFindings.length})
                             </span>
                             {showUnobservable ? (
                               <ChevronUp className="h-4 w-4 shrink-0" />
@@ -803,12 +942,15 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                                     <span className="text-sm font-medium text-[#1c1917]">
                                       {finding.criterion_name}
                                     </span>
-                                    <span className="text-[11px] font-mono text-[#5c534a]">
-                                      Front view needed
+                                    <span className="text-[11px] font-mono text-[#5c534a] shrink-0">
+                                      Cannot assess
                                     </span>
                                   </div>
+                                  <div className="text-[11px] font-mono text-[#9f3e23]">
+                                    {finding.source_reference}
+                                  </div>
                                   <p className="text-xs text-[#5c534a] leading-relaxed">
-                                    {finding.actionable_feedback}
+                                    {finding.uncertainty_reason || finding.actionable_feedback}
                                   </p>
                                 </div>
                               ))}
@@ -825,7 +967,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
         )}
 
         {/* ================================================================= */}
-        {/* TAB 2: CLEAN ANALYSIS HISTORY                                     */}
+        {/* TAB 2: ANALYSIS HISTORY                                           */}
         {/* ================================================================= */}
         {activeTab === 'history' && (
           <div className="space-y-6">
@@ -848,13 +990,11 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
               <div className="rounded-2xl md:rounded-lg border border-[#d4c4b0] bg-[#faf5ee] p-10 text-center space-y-3">
                 <History className="h-8 w-8 text-[#c15334] mx-auto" />
                 <p className="text-sm text-[#5c534a]">
-                  No analyses saved yet. Upload a squat video or run the reference clip from the
-                  Analyze tab.
+                  No analyses saved yet. Upload an MP4 or MOV squat video from the Analyze tab.
                 </p>
               </div>
             ) : (
               <>
-                {/* Mobile Cards */}
                 <div className="space-y-3 md:hidden">
                   {history.map((item) => (
                     <div
@@ -867,7 +1007,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                             {item.filename}
                           </div>
                           <div className="font-mono text-[11px] text-[#5c534a] mt-0.5">
-                            {new Date(item.createdAt).toLocaleDateString()}
+                            {new Date(item.createdAt).toLocaleDateString()} · v{item.skillVersion}
                           </div>
                         </div>
                         <span
@@ -875,7 +1015,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                             item.status === 'completed' ? 'text-[#385200]' : 'text-[#9f3e23]'
                           }`}
                         >
-                          {item.status === 'completed' ? 'Completed' : 'Incomplete'}
+                          {item.status === 'completed' ? 'Completed' : 'Failed'}
                         </span>
                       </div>
 
@@ -883,7 +1023,8 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         <span>{item.repsDetected} reps</span>
                         <span>
                           <strong className="text-[#385200]">{item.meetsCount} meets</strong> ·{' '}
-                          <strong className="text-[#9f3e23]">{item.doesNotMeetCount} needs work</strong>
+                          <strong className="text-[#9f3e23]">{item.doesNotMeetCount} fails</strong> ·{' '}
+                          <span>{item.cannotAssessCount} N/A</span>
                         </span>
                       </div>
 
@@ -910,7 +1051,6 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                   ))}
                 </div>
 
-                {/* Desktop Table */}
                 <div className="hidden md:block overflow-x-auto rounded-lg border border-[#d4c4b0] bg-[#faf5ee]">
                   <table className="w-full text-left border-collapse text-sm">
                     <thead>
@@ -918,7 +1058,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         <th className="py-3 px-4 font-semibold">Recording</th>
                         <th className="py-3 px-4 font-semibold">Status</th>
                         <th className="py-3 px-4 font-semibold text-right">Reps</th>
-                        <th className="py-3 px-4 font-semibold text-right">Meets / Needs Work</th>
+                        <th className="py-3 px-4 font-semibold text-right">
+                          Meets / Does Not Meet / Cannot Assess
+                        </th>
                         <th className="py-3 px-4 font-semibold">Date</th>
                         <th className="py-3 px-4 font-semibold text-right">Actions</th>
                       </tr>
@@ -928,6 +1070,9 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                         <tr key={item.analysisId} className="hover:bg-[#f2e8dc]/60">
                           <td className="py-3 px-4">
                             <div className="font-medium text-[#1c1917]">{item.filename}</div>
+                            <div className="font-mono text-[11px] text-[#5c534a]">
+                              Skill v{item.skillVersion}
+                            </div>
                           </td>
                           <td className="py-3 px-4 font-mono text-xs">
                             <span
@@ -937,7 +1082,7 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                                   : 'text-[#9f3e23] font-semibold'
                               }
                             >
-                              {item.status === 'completed' ? 'Completed' : 'Incomplete'}
+                              {item.status === 'completed' ? 'Completed' : 'Failed'}
                             </span>
                           </td>
                           <td className="py-3 px-4 font-mono text-xs text-right tabular-nums">
@@ -945,7 +1090,8 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                           </td>
                           <td className="py-3 px-4 font-mono text-xs text-right tabular-nums">
                             <span className="text-[#385200]">{item.meetsCount}</span> /{' '}
-                            <span className="text-[#9f3e23]">{item.doesNotMeetCount}</span>
+                            <span className="text-[#9f3e23]">{item.doesNotMeetCount}</span> /{' '}
+                            <span className="text-[#5c534a]">{item.cannotAssessCount}</span>
                           </td>
                           <td className="py-3 px-4 font-mono text-xs text-[#5c534a] whitespace-nowrap">
                             {new Date(item.createdAt).toLocaleString()}
@@ -996,18 +1142,18 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
                   Delete My Account
                 </button>
               ) : (
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={handleDeleteAccount}
-                    className="min-h-[44px] rounded-xl md:rounded-md bg-[#a84427] px-4 py-2 text-xs font-medium text-[#faf5ee] hover:bg-[#8f381f] whitespace-nowrap"
+                    className="min-h-[44px] rounded-xl md:rounded-md bg-[#9f3e23] px-4 py-2 text-xs font-medium text-[#faf5ee] hover:bg-[#7f301a] whitespace-nowrap"
                   >
                     Confirm Delete
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteAccount(false)}
-                    className="min-h-[44px] rounded-xl md:rounded-md border border-[#d4c4b0] px-3.5 py-2 text-xs font-medium text-[#5c534a]"
+                    className="min-h-[44px] rounded-xl md:rounded-md border border-[#d4c4b0] px-3 py-2 text-xs text-[#5c534a]"
                   >
                     Cancel
                   </button>
@@ -1018,104 +1164,163 @@ export function DashboardWorkspace({ profile, onSignOut }: DashboardWorkspacePro
         )}
       </main>
 
-      {/* Mobile Slide-Up Capture Sheet */}
-      {showMobileSheet && (
+      {/* ================================================================= */}
+      {/* INSPECT ANALYSIS JSON DRAWER (PRD FR-10, Exact 15-Field Audit)    */}
+      {/* ================================================================= */}
+      {showJsonDrawer && activeReport && (
         <div
-          className="fixed inset-0 z-50 md:hidden flex items-end bg-[#141210]/60 backdrop-blur-xs"
-          onClick={() => setShowMobileSheet(false)}
+          className="fixed inset-0 z-50 flex justify-end bg-[#141210]/65 backdrop-blur-xs"
+          onClick={() => setShowJsonDrawer(false)}
         >
           <div
-            className="w-full rounded-t-3xl bg-[#faf5ee] border-t border-[#d4c4b0] px-5 pt-3 pb-8 pb-safe space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
+            className="relative flex h-full w-full max-w-2xl flex-col bg-[#141210] text-[#f2e8dc] border-l border-[#f2e8dc]/15 shadow-2xl"
           >
-            <div className="w-10 h-1.5 rounded-full bg-[#d4c4b0] mx-auto" />
-
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-bold text-[#1c1917]">
-                Check a Squat Set
-              </h3>
+            <div className="flex items-center justify-between gap-4 border-b border-[#f2e8dc]/15 px-5 py-4">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#f2e8dc]">
+                  Inspect Analysis JSON
+                </h2>
+                <p className="font-mono text-xs text-[#9e9184] mt-0.5">
+                  {activeReport.analysis_id} · skill v{activeReport.skill_version} · 15-field audit
+                  schema
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowMobileSheet(false)}
-                aria-label="Close capture options"
-                className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-[#5c534a]"
+                onClick={() => setShowJsonDrawer(false)}
+                aria-label="Close JSON drawer"
+                className="h-9 w-9 inline-flex items-center justify-center rounded-lg bg-[#f2e8dc]/10 text-[#f2e8dc] hover:bg-[#f2e8dc]/20"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                onClick={() => cameraInputRef.current?.click()}
-                className="w-full min-h-[52px] flex items-center gap-3 rounded-2xl bg-[#a84427] px-4 text-left text-sm font-medium text-[#faf5ee] active:scale-[0.98]"
-              >
-                <Camera className="h-5 w-5 shrink-0" />
-                <div>
-                  <div>Record Side-View Video</div>
-                  <div className="text-[11px] text-[#f2e8dc]/80 font-normal">
-                    Opens rear phone camera directly
-                  </div>
-                </div>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#f2e8dc]/15 px-5 py-3 bg-[#1b1815]">
+              <div className="flex items-center rounded-lg bg-[#f2e8dc]/10 p-1 font-mono text-xs">
+                <button
+                  type="button"
+                  onClick={() => setJsonViewMode('findings_15')}
+                  className={`px-3 py-1.5 rounded-md transition-colors ${
+                    jsonViewMode === 'findings_15'
+                      ? 'bg-[#b6ff2e] text-[#141210] font-semibold'
+                      : 'text-[#d4c4b0] hover:text-white'
+                  }`}
+                >
+                  15-Field Findings ({activeReport.repetitions.flatMap((r) => r.findings).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setJsonViewMode('full_report')}
+                  className={`px-3 py-1.5 rounded-md transition-colors ${
+                    jsonViewMode === 'full_report'
+                      ? 'bg-[#b6ff2e] text-[#141210] font-semibold'
+                      : 'text-[#d4c4b0] hover:text-white'
+                  }`}
+                >
+                  Full Analysis Report
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full min-h-[52px] flex items-center gap-3 rounded-2xl bg-[#141210] px-4 text-left text-sm font-medium text-[#b6ff2e] active:scale-[0.98]"
-              >
-                <Upload className="h-5 w-5 shrink-0" />
-                <div>
-                  <div>Choose Video File</div>
-                  <div className="text-[11px] text-[#d4c4b0] font-normal">
-                    MP4, MOV, or WebM · Max 60s
-                  </div>
-                </div>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyJson}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#b6ff2e] px-3 py-1.5 font-mono text-xs font-semibold text-[#141210] hover:bg-[#c8ff62]"
+                >
+                  {jsonCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{jsonCopied ? 'Copied' : 'Copy JSON'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadJson}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#f2e8dc]/20 px-3 py-1.5 font-mono text-xs text-[#f2e8dc] hover:bg-[#f2e8dc]/10"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </button>
+              </div>
+            </div>
 
-              <button
-                type="button"
-                onClick={handleRunReferenceVideo}
-                className="w-full min-h-[48px] flex items-center gap-3 rounded-2xl border border-[#d4c4b0] bg-[#f2e8dc] px-4 text-left text-sm font-medium text-[#1c1917] active:scale-[0.98]"
-              >
-                <PlayCircle className="h-5 w-5 text-[#385200] shrink-0" />
-                <span>Try Reference Squat Video</span>
-              </button>
+            <div className="flex-1 overflow-auto p-5">
+              <pre className="font-mono text-xs leading-relaxed text-[#f2e8dc]/90 whitespace-pre-wrap break-words">
+                {formattedAuditJson}
+              </pre>
             </div>
           </div>
         </div>
       )}
 
-      {/* Clean 2-Tab Mobile Bottom Bar */}
+      {/* Mobile Bottom Tab Bar */}
       <nav
-        aria-label="Mobile primary navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[#f2e8dc]/15 bg-[#141210]/95 backdrop-blur-md pb-safe"
+        aria-label="Primary mobile navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#d4c4b0] bg-[#faf5ee]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-2 h-[60px] items-center">
-          {(
-            [
-              { id: 'workspace', label: 'Analyze', icon: Activity },
-              { id: 'history', label: 'History', icon: History },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors active:scale-95 ${
-                  active ? 'text-[#b6ff2e]' : 'text-[#a89b8e]'
-                }`}
-              >
-                <Icon className="h-5 w-5" strokeWidth={active ? 2.4 : 1.8} />
-                <span className="text-[10px] font-medium tracking-tight">{tab.label}</span>
-              </button>
-            );
-          })}
+        <div className="grid grid-cols-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('workspace')}
+            className={`min-h-[56px] flex flex-col items-center justify-center gap-1 text-[11px] font-medium ${
+              activeTab === 'workspace' ? 'text-[#9f3e23]' : 'text-[#5c534a]'
+            }`}
+          >
+            <Activity className="h-5 w-5" />
+            <span>Analyze</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('history')}
+            className={`min-h-[56px] flex flex-col items-center justify-center gap-1 text-[11px] font-medium ${
+              activeTab === 'history' ? 'text-[#9f3e23]' : 'text-[#5c534a]'
+            }`}
+          >
+            <History className="h-5 w-5" />
+            <span>History</span>
+          </button>
         </div>
       </nav>
+
+      {/* Mobile Upload / Demo Action Sheet */}
+      {showMobileSheet && (
+        <div
+          className="md:hidden fixed inset-0 z-50 flex items-end bg-[#141210]/60 backdrop-blur-xs"
+          onClick={() => setShowMobileSheet(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-3xl bg-[#faf5ee] border-t border-[#d4c4b0] p-5 pb-safe space-y-3"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#e7dac9]">
+              <h3 className="font-display text-base font-bold text-[#1c1917]">
+                Choose Squat Video
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowMobileSheet(false)}
+                className="h-9 w-9 inline-flex items-center justify-center rounded-full bg-[#e7dac9] text-[#1c1917]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#a84427] text-sm font-medium text-[#faf5ee]"
+            >
+              <Upload className="h-4 w-4" />
+              <span>Upload MP4 / MOV from Library</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRunReferenceVideo}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#d4c4b0] bg-[#f2e8dc] text-sm font-medium text-[#1c1917]"
+            >
+              <PlayCircle className="h-4 w-4 text-[#385200]" />
+              <span>Analyze Reference Squat Video</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

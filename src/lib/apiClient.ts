@@ -3,7 +3,7 @@ import type { AnalysisReport, PipelineObservations } from '../types/assessment.t
 export interface UserProfile {
   userId: string;
   email: string;
-  authMethod: 'email_otp' | 'google_firebase';
+  authMethod: 'supabase_otp' | 'email_otp' | 'google_firebase';
   createdAt: string;
   lastSignInAt: string;
 }
@@ -161,7 +161,7 @@ export const apiClient = {
 
   evaluateObservations(payload: {
     observations: PipelineObservations;
-    skillYaml?: string;
+    skillJson?: string;
     useGeminiNarrative: boolean;
     isSample?: boolean;
     fileSizeBytes?: number;
@@ -179,7 +179,7 @@ export const apiClient = {
     });
   },
 
-  reEvaluateAnalysis(analysisId: string, skillYaml: string, useGeminiNarrative = false) {
+  reEvaluateAnalysis(analysisId: string, skillJson: string, useGeminiNarrative = false) {
     return apiFetch<{
       ok: boolean;
       analysisId: string;
@@ -196,7 +196,7 @@ export const apiClient = {
       observations: PipelineObservations;
     }>(`/api/analyses/${encodeURIComponent(analysisId)}/re-evaluate`, {
       method: 'POST',
-      body: JSON.stringify({ skillYaml, useGeminiNarrative }),
+      body: JSON.stringify({ skillJson, useGeminiNarrative }),
     });
   },
 
@@ -207,13 +207,13 @@ export const apiClient = {
   },
 
   getSkills() {
-    return apiFetch<{ defaultYaml: string; revisions: SkillRevision[] }>('/api/skills');
+    return apiFetch<{ defaultJson: string; revisions: SkillRevision[] }>('/api/skills');
   },
 
-  saveSkill(yamlContent: string) {
+  saveSkill(skillJson: string) {
     return apiFetch<{ ok: boolean; revision: SkillRevision }>('/api/skills', {
       method: 'POST',
-      body: JSON.stringify({ yamlContent }),
+      body: JSON.stringify({ skillJson }),
     });
   },
 
