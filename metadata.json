@@ -1,0 +1,8 @@
+{
+  "name": "Remix Plumbline — Evidence-Grounded Squat Assessment",
+  "description": "Side-view barbell squat video analysis with pose landmark tracking, barbell path verification, deterministic rule evaluation, and source-cited findings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

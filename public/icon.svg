@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#141210" />
+  <rect x="36" y="36" width="440" height="440" rx="84" stroke="#c15334" stroke-width="10" stroke-opacity="0.55" />
+  <!-- Vertical Acid Green Plumbline -->
+  <line x1="256" y1="88" x2="256" y2="392" stroke="#b6ff2e" stroke-width="14" stroke-linecap="round" stroke-dasharray="22 18" />
+  <!-- Barbell Plate Ring -->
+  <circle cx="256" cy="184" r="64" fill="#141210" stroke="#f2e8dc" stroke-width="24" />
+  <circle cx="256" cy="184" r="20" fill="#b6ff2e" />
+  <!-- Horizontal Depth Reference Line -->
+  <line x1="128" y1="308" x2="384" y2="308" stroke="#c15334" stroke-width="16" stroke-linecap="round" />
+  <!-- Plumb Bob Diamond -->
+  <polygon points="256,424 226,374 286,374" fill="#b6ff2e" />
+</svg>
